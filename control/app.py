@@ -67,35 +67,27 @@ AGENT_SPECS = {
     "ollama": {"image": "hermit-agent-ollama:latest", "config_subdir": "ollama"},
     "openclaw@2026.2.9": {"image": "hermit-agent-openclaw-2026.2.9:latest", "config_subdir": "openclaw"},
 }
-# 对外参数模型：只允许用户控制 CPU 核数与 CPU 上限。
+# 对外参数模型：只允许用户控制 vCPU 核数。
 # 镜像、挂载、宿主端口由 control 内部固定/自动分配，不接受外部输入，也不在 schema/API 中暴露。
-CONTAINER_PARAM_SCHEMA_VERSION = 2
-DEFAULT_CPU_CORES = 1
-DEFAULT_CPU_PERCENT = 80
-# Docker CPU 周期（微秒）；仅用于说明 CpuQuota 等价换算，实际下发 NanoCpus。
-CPU_PERIOD_MICROS = 100000
+CONTAINER_PARAM_SCHEMA_VERSION = 3
+DEFAULT_CPU_CORES = 4
+# 上限取宿主逻辑核数，且至少容纳默认值；避免 101 这类拍脑袋边界。
+MAX_CPU_CORES = max(DEFAULT_CPU_CORES, int(os.cpu_count() or DEFAULT_CPU_CORES))
 CONTAINER_PARAM_SCHEMA = {
     "version": CONTAINER_PARAM_SCHEMA_VERSION,
     "fields": [
         {"name": "name", "label": "名称", "type": "string", "required_on_create": True},
         {"name": "type", "label": "类型", "type": "select", "options": list(AGENT_SPECS)},
-        {"name": "cpu_cores", "label": "CPU 核数", "type": "int", "min": 1,
-         "default": DEFAULT_CPU_CORES},
-        {"name": "cpu_percent", "label": "CPU 上限(%)", "type": "int", "min": 0, "max": 100,
-         "default": DEFAULT_CPU_PERCENT},
+        {"name": "cpu_cores", "label": "vCPU 核数", "type": "int", "min": 1,
+         "max": MAX_CPU_CORES, "default": DEFAULT_CPU_CORES},
     ],
-    "defaults": {"cpu_cores": DEFAULT_CPU_CORES, "cpu_percent": DEFAULT_CPU_PERCENT},
-    # 两个字段共同折算成一个硬上限，只下发 NanoCpus：
-    #   有效核数 = cpu_cores * cpu_percent / 100（cpu_percent=0 表示不限制）
-    #   NanoCpus = 有效核数 * 1e9
-    # 不设置 CpuQuota/CpuPeriod，避免 Docker 的 "Nano CPUs and CPU Quota" 冲突；
-    # 等价 CpuQuota = 有效核数 * CPU_PERIOD_MICROS，仅供核对。
+    "defaults": {"cpu_cores": DEFAULT_CPU_CORES},
+    # 核数直接折算成 Docker 硬上限，只下发 NanoCpus；不设置 CpuQuota/CpuPeriod，
+    # 避免 Docker 的 "Nano CPUs and CPU Quota" 冲突。
     "cpu_mapping": {
-        "rule": "effective_cores = cpu_cores * cpu_percent / 100; 0% = unlimited",
+        "rule": "nano_cpus = cpu_cores * 1000000000",
         "docker_field": "NanoCpus",
-        "nano_cpus": "effective_cores * 1000000000",
-        "cpu_period_micros": CPU_PERIOD_MICROS,
-        "equivalent_cpu_quota": "effective_cores * cpu_period_micros",
+        "nano_cpus": "cpu_cores * 1000000000",
     },
 }
 # Used in API handlers (line 259, 300, 310) as default line count shown in each card.
@@ -1127,35 +1119,22 @@ def create_app(docker_client=None):
         return base or "agent"
 
     def _parse_cpu_cores(raw):
-        """CPU 核数：正整数，默认 1。"""
+        """vCPU 核数：1-MAX_CPU_CORES 的正整数，默认 4。"""
         if raw is None or raw == "":
             return DEFAULT_CPU_CORES
         if isinstance(raw, bool):
-            raise ValueError("CPU 核数必须是正整数")
+            raise ValueError(f"vCPU 核数必须是 1-{MAX_CPU_CORES} 的正整数")
         try:
             value = float(raw)
         except (TypeError, ValueError):
-            raise ValueError("CPU 核数必须是正整数")
-        if not math.isfinite(value) or value != int(value) or value <= 0:
-            raise ValueError("CPU 核数必须是正整数")
-        return int(value)
-
-    def _parse_cpu_percent(raw):
-        """CPU 上限：整数百分比 0-100，默认 80；0 = 不限制。"""
-        if raw is None or raw == "":
-            return DEFAULT_CPU_PERCENT
-        if isinstance(raw, bool):
-            raise ValueError("CPU 上限必须是 0-100 的整数")
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            raise ValueError("CPU 上限必须是 0-100 的整数")
-        if not math.isfinite(value) or value != int(value) or value < 0 or value > 100:
-            raise ValueError("CPU 上限必须是 0-100 的整数（0=不限制）")
+            raise ValueError(f"vCPU 核数必须是 1-{MAX_CPU_CORES} 的正整数")
+        if (not math.isfinite(value) or value != int(value)
+                or value < 1 or value > MAX_CPU_CORES):
+            raise ValueError(f"vCPU 核数必须是 1-{MAX_CPU_CORES} 的正整数")
         return int(value)
 
     def _normalize_container_params(body, agent_type=None, name=None, existing=None):
-        """新建/重建共用：只解析用户可控的 CPU 参数。
+        """新建/重建共用：只解析用户可控的 vCPU 核数。
 
         镜像、挂载、宿主端口不从这里读取：创建时由 AGENT_SPECS / _build_runtime_volumes /
         find_next_port 固定或自动分配；重建时沿用原容器，不受请求体影响。
@@ -1168,27 +1147,16 @@ def create_app(docker_client=None):
         raw_name = body.get("name", name if name is not None else existing.get("name", ""))
         base_name = _safe_name_part(raw_name)
         cores_raw = body["cpu_cores"] if body.get("cpu_cores") not in (None, "") else existing.get("cpu_cores")
-        percent_raw = body["cpu_percent"] if body.get("cpu_percent") not in (None, "") else existing.get("cpu_percent")
         return {
             "schema_version": CONTAINER_PARAM_SCHEMA_VERSION,
             "name": base_name,
             "type": atype,
             "cpu_cores": _parse_cpu_cores(cores_raw),
-            "cpu_percent": _parse_cpu_percent(percent_raw),
         }
 
-    def _cpu_run_kwargs(cpu_cores, cpu_percent):
-        """把「核数 × 上限」折算成唯一的 Docker 硬上限。
-
-        规则：effective_cores = cpu_cores * cpu_percent / 100；0% = 不限制。
-        只下发 NanoCpus（effective_cores * 1e9），不设置 CpuQuota/CpuPeriod，
-        否则 Docker 会报 "Conflicting options: Nano CPUs and CPU Quota"。
-        若需用 CpuQuota 核对：cpu_period=100000、cpu_quota=effective_cores*100000。
-        """
-        if cpu_percent <= 0:
-            return {}
-        nano_cpus = int(round(cpu_cores * cpu_percent / 100.0 * 1_000_000_000))
-        return {"nano_cpus": nano_cpus} if nano_cpus > 0 else {}
+    def _cpu_run_kwargs(cpu_cores):
+        """vCPU 核数直接折算成 Docker 硬上限，只下发 NanoCpus。"""
+        return {"nano_cpus": int(cpu_cores) * 1_000_000_000}
 
     def _container_params_path(container_name):
         return os.path.join(app.config["WORKSPACES_ROOT"], container_name, "config", "container.json")
@@ -1279,45 +1247,31 @@ def create_app(docker_client=None):
         return env_vars
 
     def _params_from_container(container):
-        """已有卡片：只返回对外允许的 CPU 参数；老卡片从实际限制/labels 推导。"""
+        """已有卡片：只返回 vCPU 核数；老卡片从 container.json/labels/NanoCpus 推导。"""
         name = container.name
         stored = _read_container_params(name)
         labels = ((container.attrs or {}).get("Config", {}) or {}).get("Labels", {}) or {}
         atype = labels.get("hermit.agent_type") or stored.get("type") or ""
         nano = int(((container.attrs or {}).get("HostConfig", {}) or {}).get("NanoCpus") or 0)
-        try:
-            cores = int(float(labels.get("hermit.cpu_cores"))) if labels.get("hermit.cpu_cores") not in (None, "") else DEFAULT_CPU_CORES
-        except (TypeError, ValueError):
-            cores = DEFAULT_CPU_CORES
-        if cores <= 0:
-            cores = DEFAULT_CPU_CORES
-        label_cpu = labels.get("hermit.cpu_percent")
-        if label_cpu not in (None, ""):
+        cores = None
+        for raw in (stored.get("cpu_cores"), labels.get("hermit.cpu_cores")):
+            if raw in (None, ""):
+                continue
             try:
-                percent = int(float(label_cpu))
-            except (TypeError, ValueError):
-                percent = DEFAULT_CPU_PERCENT
-        elif nano:
-            # 老卡片只有 NanoCpus：按 1 核基准反推上限（NanoCpus / 1e7 = 核数 × 百分比）。
-            percent = int(round(nano / 10_000_000.0 / cores))
-        else:
-            percent = DEFAULT_CPU_PERCENT
-        percent = max(0, min(100, percent))
-        params = {
+                cores = _parse_cpu_cores(raw)
+                break
+            except ValueError:
+                pass
+        if cores is None:
+            # 老卡片没有核数记录：有 NanoCpus 就按 1 核 = 1e9 反推，否则用默认值。
+            cores = max(1, int(round(nano / 1_000_000_000))) if nano else DEFAULT_CPU_CORES
+            cores = min(cores, MAX_CPU_CORES)
+        return {
             "schema_version": CONTAINER_PARAM_SCHEMA_VERSION,
             "name": derive_agent_basename(name),
             "type": atype,
             "cpu_cores": cores,
-            "cpu_percent": percent,
         }
-        # container.json 可能由旧版本写入过隐藏字段，这里只回填两个 CPU 值。
-        for key in ("cpu_cores", "cpu_percent"):
-            if stored.get(key) not in (None, ""):
-                try:
-                    params[key] = _parse_cpu_cores(stored[key]) if key == "cpu_cores" else _parse_cpu_percent(stored[key])
-                except ValueError:
-                    pass
-        return params
 
 
     def _tail_logs(container, tail):
@@ -1440,7 +1394,7 @@ def create_app(docker_client=None):
         host_port = find_next_port()
         normalized_name = params["name"]
         container_name = f"{host_port}-{normalized_name}"
-        _d("create", f"container={container_name} host_port={host_port} cpu={params['cpu_cores']}x{params['cpu_percent']}%")
+        _d("create", f"container={container_name} host_port={host_port} vcpu={params['cpu_cores']}")
         labels = {
             MANAGED_LABEL_KEY: MANAGED_LABEL_VALUE,
             "hermit.agent_type": params["type"],
@@ -1448,7 +1402,6 @@ def create_app(docker_client=None):
             "hermit.service_port": str(SERVICE_PORT),
             "hermit.params_version": str(CONTAINER_PARAM_SCHEMA_VERSION),
             "hermit.cpu_cores": str(params["cpu_cores"]),
-            "hermit.cpu_percent": str(params["cpu_percent"]),
         }
         # 注意：control 自己跑在容器里，创建目录/改权限必须用**容器内路径**（/workspaces、/logs）；
         # host_* 只是传给 Docker 当 bind source 的宿主机路径。目录必须是 777。
@@ -1481,11 +1434,11 @@ def create_app(docker_client=None):
             network="hermit-claw_openclaw-network",
             extra_hosts=["host.docker.internal:host-gateway"],
             shm_size="8g",
-            **_cpu_run_kwargs(params["cpu_cores"], params["cpu_percent"]),
+            **_cpu_run_kwargs(params["cpu_cores"]),
             device_requests=[docker.types.DeviceRequest(count=-1, capabilities=[["gpu"]])],
         )
         _write_container_params(container_name, params)
-        _d("create", f"container.run() done, id={container.id} cpu={params['cpu_cores']}x{params['cpu_percent']}%")
+        _d("create", f"container.run() done, id={container.id} vcpu={params['cpu_cores']}")
 
         result = {
             "container_name": container.name,
@@ -1493,7 +1446,6 @@ def create_app(docker_client=None):
             "host_port": host_port,
             "service_port": SERVICE_PORT,
             "cpu_cores": params["cpu_cores"],
-            "cpu_percent": params["cpu_percent"],
             "params": params,
             "created_at": now_iso(),
         }
@@ -1501,12 +1453,12 @@ def create_app(docker_client=None):
         return result
 
     def recreate_agent(container_name, body=None):
-        """重建沿用固定镜像/挂载/端口，只允许调整 CPU 核数与上限。"""
+        """重建沿用固定镜像/挂载/端口，只允许调整 vCPU 核数。"""
         container = docker_client_or_default().containers.get(container_name)
         existing = _params_from_container(container)
-        # 重建时 type/name/镜像/端口都固定沿用原容器，只取两个 CPU 字段。
+        # 重建时 type/name/镜像/端口都固定沿用原容器，只取 vCPU 核数。
         body = body or {}
-        cpu_body = {k: body[k] for k in ("cpu_cores", "cpu_percent") if k in body}
+        cpu_body = {k: body[k] for k in ("cpu_cores",) if k in body}
         params = _normalize_container_params(cpu_body, existing=existing)
         if params["type"] not in AGENT_SPECS:
             raise ValueError("Unsupported agent type")
@@ -1534,7 +1486,6 @@ def create_app(docker_client=None):
             "hermit.service_port": str(SERVICE_PORT),
             "hermit.params_version": str(CONTAINER_PARAM_SCHEMA_VERSION),
             "hermit.cpu_cores": str(params["cpu_cores"]),
-            "hermit.cpu_percent": str(params["cpu_percent"]),
         }
         new_container = docker_client_or_default().containers.run(
             spec["image"],
@@ -1552,7 +1503,7 @@ def create_app(docker_client=None):
             network="hermit-claw_openclaw-network",
             extra_hosts=["host.docker.internal:host-gateway"],
             shm_size="8g",
-            **_cpu_run_kwargs(params["cpu_cores"], params["cpu_percent"]),
+            **_cpu_run_kwargs(params["cpu_cores"]),
             device_requests=[docker.types.DeviceRequest(count=-1, capabilities=[["gpu"]])],
         )
         _write_container_params(container_name, params)
@@ -1563,7 +1514,6 @@ def create_app(docker_client=None):
             "ssh_port": host_port - 10000,
             "service_port": SERVICE_PORT,
             "cpu_cores": params["cpu_cores"],
-            "cpu_percent": params["cpu_percent"],
             "params": params,
             "recreated_at": now_iso(),
         }
@@ -1676,7 +1626,6 @@ def create_app(docker_client=None):
             item.update({
                 "params_version": p.get("schema_version"),
                 "cpu_cores": p.get("cpu_cores"),
-                "cpu_percent": p.get("cpu_percent"),
             })
         except Exception:
             pass
@@ -3704,6 +3653,11 @@ def create_app(docker_client=None):
             </select>
             <span id="thinkingHint" style="font-size:11px;opacity:.7;white-space:nowrap;"></span>
           </div>
+          <span style="flex:1;"></span>
+          <label class="param-inline" for="cpuCores" title="vCPU 核数：1-{MAX_CPU_CORES} 的正整数，默认 {DEFAULT_CPU_CORES}" style="gap:8px;">
+            vCPU 核数
+            <input id="cpuCores" type="number" min="1" max="{MAX_CPU_CORES}" step="1" value="{DEFAULT_CPU_CORES}" style="padding:6px 8px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.2);border-radius:4px;color:#fff;width:90px;min-width:90px;">
+          </label>
         </div>
         <div class="sub">创建类型：claude / openclaw@2026.2.9；端口从 19081 递增，容器名格式：端口号-容器名称。</div>
         <div class="panel">
@@ -3712,14 +3666,6 @@ def create_app(docker_client=None):
             <input id="agentName" placeholder="输入容器名称（例如 writer）" />
             <button id="createBtn">一键创建</button>
             <span class="small" id="notice"></span>
-          </div>
-          <div class="row" style="margin-top:10px;">
-            <label class="param-inline">CPU 核数
-              <input id="cpuCores" type="number" min="1" step="1" value="1" style="min-width:80px;width:80px;" title="正整数；表示分配几个 CPU 核">
-            </label>
-            <label class="param-inline">CPU 上限(%)
-              <input id="cpuPercent" type="number" min="0" max="100" step="1" value="80" style="min-width:80px;width:80px;" title="0-100；0 = 不限制。有效核数 = 核数 × 上限 / 100">
-            </label>
           </div>
         </div>
       </div>
@@ -3748,7 +3694,6 @@ def create_app(docker_client=None):
       const createBtn = document.getElementById("createBtn");
       const notice = document.getElementById("notice");
       const cpuCores = document.getElementById("cpuCores");
-      const cpuPercent = document.getElementById("cpuPercent");
       const tail = 20;
 
       function showModal(title, content) {{
@@ -4012,33 +3957,25 @@ def create_app(docker_client=None):
         }};
         div.querySelector('button[data-action="recreate"]').onclick = async () => {{
           if (!managed) return;
-          const currentCores = (item.cpu_cores === undefined || item.cpu_cores === null) ? 1 : item.cpu_cores;
-          const rawCores = prompt("CPU 核数（正整数，默认 1）", String(currentCores));
+          const currentCores = (item.cpu_cores === undefined || item.cpu_cores === null) ? 4 : item.cpu_cores;
+          const rawCores = prompt("vCPU 核数（正整数，默认 4）", String(currentCores));
           if (rawCores === null) return;
-          const cores = rawCores.trim() === "" ? 1 : Number(rawCores);
+          const cores = rawCores.trim() === "" ? 4 : Number(rawCores);
           if (!Number.isInteger(cores) || cores <= 0) {{
-            logBox.textContent += `\nERROR: CPU 核数必须是正整数\n`;
-            return;
-          }}
-          const currentPercent = (item.cpu_percent === undefined || item.cpu_percent === null) ? 80 : item.cpu_percent;
-          const rawPercent = prompt("CPU 上限（%，默认 80；0 = 不限制）", String(currentPercent));
-          if (rawPercent === null) return;
-          const percent = rawPercent.trim() === "" ? 80 : Number(rawPercent);
-          if (!Number.isInteger(percent) || percent < 0 || percent > 100) {{
-            logBox.textContent += `\nERROR: CPU 上限必须是 0-100 的整数\n`;
+            logBox.textContent += `\nERROR: vCPU 核数必须是正整数\n`;
             return;
           }}
           const r = await fetch(`/api/agents/${{encodeURIComponent(item.container_name)}}/recreate`, {{
             method: "POST",
             headers: {{ "Content-Type": "application/json" }},
-            body: JSON.stringify({{ cpu_cores: cores, cpu_percent: percent }}),
+            body: JSON.stringify({{ cpu_cores: cores }}),
           }});
           const d = await r.json();
           if (!r.ok) {{
             logBox.textContent += `\nERROR: ${{d.error || `HTTP ${{r.status}}`}}\n`;
             return;
           }}
-          logBox.textContent += `\n(recreated) ${{d.container_name}} · CPU ${{d.cpu_cores === undefined ? cores : d.cpu_cores}} 核 × ${{d.cpu_percent === undefined ? percent : d.cpu_percent}}%\n`;
+          logBox.textContent += `\n(recreated) ${{d.container_name}} · vCPU ${{d.cpu_cores === undefined ? cores : d.cpu_cores}} 核\n`;
           await refreshCards();
         }};
         div.querySelector('button[data-action="switch-model"]').onclick = async (e) => {{
@@ -4589,22 +4526,15 @@ def create_app(docker_client=None):
           return;
         }}
         const coresText = cpuCores.value.trim();
-        const percentText = cpuPercent.value.trim();
-        const cores = coresText === "" ? 1 : Number(coresText);
-        const percent = percentText === "" ? 80 : Number(percentText);
+        const cores = coresText === "" ? 4 : Number(coresText);
         if (!Number.isInteger(cores) || cores <= 0) {{
-          notice.textContent = "CPU 核数必须是正整数";
-          return;
-        }}
-        if (!Number.isInteger(percent) || percent < 0 || percent > 100) {{
-          notice.textContent = "CPU 上限必须是 0-100 的整数";
+          notice.textContent = "vCPU 核数必须是正整数";
           return;
         }}
         const payload = {{
           type: agentType.value,
           name: name,
           cpu_cores: cores,
-          cpu_percent: percent,
         }};
         notice.textContent = "创建中...";
         try {{
