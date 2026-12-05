@@ -22,8 +22,15 @@ public class PlayerActivity extends Activity {
     private String origUrl;
     private String curUrl;
     private String base;
+    private final java.util.List<String> seqNames = new java.util.ArrayList<>();
+    private int seqIndex = -1;
     private long seq;
     private boolean triedAlt;
+    private android.widget.FrameLayout root;
+    private android.widget.TextView subView;
+    private final java.util.List<long[]> cueTimes = new java.util.ArrayList<>();
+    private final java.util.List<String> cueTexts = new java.util.ArrayList<>();
+    private final android.os.Handler uiTick = new android.os.Handler(android.os.Looper.getMainLooper());
     /** 是否已经拿到第一帧（用于「12 秒还没播就换协议」的兜底）。 */
     private boolean prepared;
     /** 已经在电视上生效的倍速（VideoView 没有 getter，自己记）。 */
@@ -40,6 +47,33 @@ public class PlayerActivity extends Activity {
      * 跟随手机：位置、播放/暂停、倍速。
      * 位置差得不多就不 seek（避免每 500ms 抖一下），倍速不支持就保持原样。
      */
+    /** 让画面保持原始宽高比：按视频比例算一个居中的显示区域，其余留黑。 */
+    private void fitVideo(MediaPlayer mp) {
+        try {
+            int vw = mp.getVideoWidth();
+            int vh = mp.getVideoHeight();
+            if (vw <= 0 || vh <= 0) return;
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            int sw = dm.widthPixels;
+            int sh = dm.heightPixels;
+            float videoRatio = (float) vw / (float) vh;
+            float screenRatio = (float) sw / (float) sh;
+            int w = sw, h = sh;
+            if (videoRatio > screenRatio) {
+                h = Math.round(sw / videoRatio);
+            } else {
+                w = Math.round(sh * videoRatio);
+            }
+            android.widget.FrameLayout.LayoutParams lp =
+                    (android.widget.FrameLayout.LayoutParams) vv.getLayoutParams();
+            lp.width = w;
+            lp.height = h;
+            lp.gravity = android.view.Gravity.CENTER;
+            vv.setLayoutParams(lp);
+        } catch (Exception ignored) {
+        }
+    }
+
     static void remote(final double posSec, final boolean paused, final float rate) {
         final PlayerActivity a = CURRENT;
         if (a == null) {
@@ -146,9 +180,33 @@ public class PlayerActivity extends Activity {
         }
         origUrl = url;
         curUrl = normalize(url);
+        if (base == null || base.isEmpty()) {
+            int cut = curUrl.indexOf("/obs/");
+            if (cut > 0) base = curUrl.substring(0, cut);
+        }
+        loadSeq();
 
+        // 字幕层：VideoView 上面盖一个 TextView，自己按 WebVTT 时间轴刷。
+        // 不用 MediaPlayer 的 timed text，是因为它要绑 SubtitleController，电视上样式也调不动。
+        root = new android.widget.FrameLayout(this);
+        root.setBackgroundColor(android.graphics.Color.BLACK);
         vv = new VideoView(this);
-        setContentView(vv);
+        root.addView(vv, new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        subView = new android.widget.TextView(this);
+        subView.setTextColor(android.graphics.Color.WHITE);
+        subView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 26);
+        subView.setGravity(android.view.Gravity.CENTER);
+        subView.setShadowLayer(4f, 0f, 2f, android.graphics.Color.BLACK);
+        subView.setPadding(24, 8, 24, 8);
+        android.widget.FrameLayout.LayoutParams subLp = new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.gravity = android.view.Gravity.BOTTOM;
+        subLp.bottomMargin = 90;      // 别压住进度条
+        root.addView(subView, subLp);
+        setContentView(root);
 
         MediaController mc = new MediaController(this);
         mc.setAnchorView(vv);
@@ -157,10 +215,12 @@ public class PlayerActivity extends Activity {
         vv.setOnPreparedListener((MediaPlayer mp) -> {
             prepared = true;
             mp.setLooping(false);
+            fitVideo(mp);              // 按视频实际比例留黑边，别把 4:3 拉成 16:9
             vv.start();
             toast("正在播放：" + (name == null ? "" : name));
             // 真正拿到第一帧才开始回执：网页据此显示「已投屏」，播不起来的不会误报成功
             ackCast(base, seq);
+            loadSubtitles();          // 准备好了再去拉字幕（同一台服务器，/api/subs?name=）
         });
         vv.setOnErrorListener((mp, what, extra) -> {
             // 域名站点常把 http 301 到 https；MediaPlayer 不一定跟随，这里换一次协议再试
@@ -197,8 +257,130 @@ public class PlayerActivity extends Activity {
         }, 12000);
     }
 
-    /** 通知 OCS「投屏指令已经真的播起来了」，网页看到回执才显示「已投屏」。 */
-    private void ackCast(final String baseUrl, final long castSeq) {
+    // ---------------------------------------------------------------- 字幕
+    /** 拉字幕：先问 /api/subs?name= 有没有，有就拿 WebVTT 解析成 cue，起一个 300ms 的刷新器。 */
+    private void loadSubtitles() {
+        if (name == null || name.isEmpty() || base == null || base.isEmpty()) {
+            return;
+        }
+        final String baseUrl = trimSlash(base);
+        final String fileName = name;
+        new Thread(() -> {
+            try {
+                java.net.URL u = new java.net.URL(baseUrl + "/api/subs?name=" + java.net.URLEncoder.encode(fileName, "UTF-8"));
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection) u.openConnection();
+                c.setConnectTimeout(5000);
+                c.setReadTimeout(20000);   // 内嵌字幕轨要现场抽，慢一点也要等
+                String json = readAll(c);
+                c.disconnect();
+                if (json == null || !json.contains("\"ok\":true")) return;
+                int i = json.indexOf("\"url\":\"");
+                if (i < 0) return;
+                int j = json.indexOf('"', i + 7);
+                if (j < 0) return;
+                String vttPath = json.substring(i + 7, j);
+                java.net.HttpURLConnection c2 = (java.net.HttpURLConnection) new java.net.URL(baseUrl + vttPath).openConnection();
+                c2.setConnectTimeout(5000);
+                c2.setReadTimeout(20000);
+                String vtt = readAll(c2);
+                c2.disconnect();
+                if (vtt == null || vtt.isEmpty()) return;
+                parseVtt(vtt);
+                uiTick.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        android.util.Log.i("ocs-tv", "字幕已加载，共 " + cueTimes.size() + " 条");
+                        tickSubtitle();
+                    }
+                });
+            } catch (Exception e) {
+                android.util.Log.w("ocs-tv", "拉字幕失败：" + e);
+            }
+        }).start();
+    }
+
+    private static String readAll(java.net.HttpURLConnection c) {
+        try {
+            java.io.InputStream in = c.getInputStream();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            in.close();
+            return new String(bos.toByteArray(), "UTF-8");
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 极简 WebVTT 解析：只认 "时间 --> 时间" 加后面的文本行。 */
+    private void parseVtt(String vtt) {
+        String[] lines = vtt.replace("\r", "").split("\n");
+        long start = -1, end = -1;
+        StringBuilder text = new StringBuilder();
+        for (String raw : lines) {
+            String line = raw.trim();
+            if (line.contains("-->")) {
+                if (start >= 0 && text.length() > 0) {
+                    cueTimes.add(new long[]{start, end});
+                    cueTexts.add(text.toString().trim());
+                }
+                String[] parts = line.split("-->");
+                start = parseTs(parts[0].trim());
+                String right = parts[1].trim().split(" ")[0];
+                end = parseTs(right);
+                text.setLength(0);
+            } else if (!line.isEmpty() && start >= 0) {
+                if (text.length() > 0) text.append('\n');
+                text.append(line.replaceAll("<[^>]+>", ""));   // 去掉 <i> 这类标签
+            }
+        }
+        if (start >= 0 && text.length() > 0) {
+            cueTimes.add(new long[]{start, end});
+            cueTexts.add(text.toString().trim());
+        }
+    }
+
+    private static long parseTs(String ts) {
+        try {
+            String[] hms = ts.split(":");
+            double sec;
+            if (hms.length == 3) {
+                sec = Integer.parseInt(hms[0]) * 3600 + Integer.parseInt(hms[1]) * 60 + Double.parseDouble(hms[2].replace(",", "."));
+            } else if (hms.length == 2) {
+                sec = Integer.parseInt(hms[0]) * 60 + Double.parseDouble(hms[1].replace(",", "."));
+            } else {
+                sec = Double.parseDouble(ts.replace(",", "."));
+            }
+            return (long) (sec * 1000);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private void tickSubtitle() {
+        if (subView == null || isFinishing()) return;
+        try {
+            long pos = vv == null ? 0 : vv.getCurrentPosition();
+            String show = "";
+            for (int i = 0; i < cueTimes.size(); i++) {
+                long[] r = cueTimes.get(i);
+                if (pos >= r[0] && pos <= r[1]) { show = cueTexts.get(i); break; }
+            }
+            if (!show.equals(subView.getText().toString())) {
+                subView.setText(show);
+            }
+        } catch (Exception ignored) {
+            // 播放器销毁过程中取位置会抛，忽略这一拍
+        }
+        uiTick.postDelayed(this::tickSubtitle, 300);
+    }
+
+    private static String trimSlash(String s) {
+        return s != null && s.endsWith("/") ? s.substring(0, s.length() - 1) : s;
+    }
+
+    /** 通知 OCS「投屏指令已经真的播起来了」，网页看到回执才显示「已投屏」。 */    private void ackCast(final String baseUrl, final long castSeq) {
         if (baseUrl == null || baseUrl.isEmpty() || castSeq <= 0) {
             return;
         }
@@ -245,6 +427,58 @@ public class PlayerActivity extends Activity {
         return u;
     }
 
+    /** 拉一次首页，按网页上的文件顺序建序列，用来支持「上下切换上一个/下一个」。 */
+    private void loadSeq() {
+        if (base == null) return;
+        new Thread(() -> {
+            final java.util.List<String> got = new java.util.ArrayList<>();
+            java.net.HttpURLConnection c = null;
+            try {
+                c = (java.net.HttpURLConnection) new java.net.URL(base.replaceAll("/+$", "") + "/").openConnection();
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(20000);
+                c.setInstanceFollowRedirects(true);
+                StringBuilder sb = new StringBuilder();
+                try (java.io.InputStream in = c.getInputStream();
+                     java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(in, "UTF-8"))) {
+                    String line;
+                    while ((line = r.readLine()) != null) sb.append(line);
+                }
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("/preview/([^\"'<>\\s]+)").matcher(sb.toString());
+                while (m.find()) {
+                    String n = java.net.URLDecoder.decode(m.group(1), "UTF-8");
+                    if (!n.isEmpty() && !got.contains(n)) got.add(n);
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (c != null) c.disconnect();
+            }
+            runOnUiThread(() -> {
+                seqNames.clear();
+                seqNames.addAll(got);
+                seqIndex = name == null ? -1 : seqNames.indexOf(name);
+            });
+        }).start();
+    }
+
+    /** 上一个/下一个文件：重新起一个播放器，当前这个关掉。 */
+    private void stepFile(int delta) {
+        if (seqNames.isEmpty() || seqIndex < 0 || base == null) {
+            toast("没有可切换的文件");
+            return;
+        }
+        seqIndex = (seqIndex + delta + seqNames.size()) % seqNames.size();
+        String next = seqNames.get(seqIndex);
+        String enc = android.net.Uri.encode(next);
+        android.content.Intent it = new android.content.Intent(this, PlayerActivity.class);
+        it.putExtra("url", base.replaceAll("/+$", "") + "/obs/" + enc);
+        it.putExtra("name", next);
+        it.putExtra("base", base);
+        startActivity(it);
+        finish();
+    }
+
     private String switchScheme(String u) {
         if (u.startsWith("https://")) return "http://" + u.substring(8);
         if (u.startsWith("http://")) return "https://" + u.substring(7);
@@ -268,9 +502,57 @@ public class PlayerActivity extends Activity {
             case KeyEvent.KEYCODE_DPAD_RIGHT:
                 if (vv != null) vv.seekTo(vv.getCurrentPosition() + 10000);
                 return true;
+            case KeyEvent.KEYCODE_DPAD_UP:
+                stepFile(-1);
+                return true;
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                stepFile(1);
+                return true;
             default:
                 return super.onKeyDown(keyCode, event);
         }
+    }
+
+    /**
+     * 左右/上下在这里最先拦截：VideoView + MediaController 会在 onKeyDown 之前
+     * 把方向键吃掉（表现为"左右键没反应"），必须在 dispatch 阶段处理。
+     */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        if (e.getAction() == KeyEvent.ACTION_DOWN) {
+            switch (e.getKeyCode()) {
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                    seekBy(-10000);
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    seekBy(10000);
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_UP:
+                    stepFile(-1);
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                    stepFile(1);
+                    return true;
+                default:
+                    break;
+            }
+        }
+        return super.dispatchKeyEvent(e);
+    }
+
+    private void seekBy(int deltaMs) {
+        if (vv == null) return;
+        int dur = vv.getDuration();
+        int target = vv.getCurrentPosition() + deltaMs;
+        if (target < 0) target = 0;
+        if (dur > 0 && target > dur - 500) target = Math.max(0, dur - 500);
+        vv.seekTo(target);
+        toast(formatTime(target) + " / " + (dur > 0 ? formatTime(dur) : "--:--"));
+    }
+
+    private String formatTime(int ms) {
+        int s = Math.max(0, ms / 1000);
+        return String.format("%d:%02d", s / 60, s % 60);
     }
 
     private void toggle() {

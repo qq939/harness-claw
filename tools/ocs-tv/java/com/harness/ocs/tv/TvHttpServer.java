@@ -20,20 +20,20 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * 电视侧的接收端：在局域网固定端口上等着，OCS 服务器把播放指令直接 POST 过来。
+ * ç”µè§†ä¾§çš„æŽ¥æ”¶ç«¯ï¼šåœ¨å±€åŸŸç½‘å›ºå®šç«¯å£ä¸Šç­‰ç€ï¼ŒOCS æœåŠ¡å™¨æŠŠæ’­æ”¾æŒ‡ä»¤ç›´æŽ¥ POST è¿‡æ¥ã€‚
  *
- * 有了这个端口，投屏就不再依赖「电视当前连的是哪台 OCS」——只要服务器能访问到电视的
- * 局域网地址，就能指挥它；换域名、换实例、多台服务器共用同一台电视都不用再去电视上改设置。
+ * æœ‰äº†è¿™ä¸ªç«¯å£ï¼ŒæŠ•å±å°±ä¸å†ä¾èµ–ã€Œç”µè§†å½“å‰è¿žçš„æ˜¯å“ªå° OCSã€â€”â€”åªè¦æœåŠ¡å™¨èƒ½è®¿é—®åˆ°ç”µè§†çš„
+ * å±€åŸŸç½‘åœ°å€ï¼Œå°±èƒ½æŒ‡æŒ¥å®ƒï¼›æ¢åŸŸåã€æ¢å®žä¾‹ã€å¤šå°æœåŠ¡å™¨å…±ç”¨åŒä¸€å°ç”µè§†éƒ½ä¸ç”¨å†åŽ»ç”µè§†ä¸Šæ”¹è®¾ç½®ã€‚
  *
- * 协议是最小的 HTTP/1.1：
- *   GET  /ping                          → 报身份（服务器用来确认「这台电视真的在听」）
- *   POST /play?file=&base=&seq=         → 立刻播放 base/obs/file
- *   POST /stop                          → 退出播放
+ * åè®®æ˜¯æœ€å°çš„ HTTP/1.1ï¼š
+ *   GET  /ping                          â†’ æŠ¥èº«ä»½ï¼ˆæœåŠ¡å™¨ç”¨æ¥ç¡®è®¤ã€Œè¿™å°ç”µè§†çœŸçš„åœ¨å¬ã€ï¼‰
+ *   POST /play?file=&base=&seq=         â†’ ç«‹åˆ»æ’­æ”¾ base/obs/file
+ *   POST /stop                          â†’ é€€å‡ºæ’­æ”¾
  */
 final class TvHttpServer {
 
     static final int PORT = 18099;
-    private static final String VER = "1.8";
+    static final String VER = "1.14";
     private static final String TAG = "ocs-tv";
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -45,7 +45,7 @@ final class TvHttpServer {
     private TvHttpServer() {
     }
 
-    /** 开始监听；重复调用无副作用（地址变了不用重启）。 */
+    /** å¼€å§‹ç›‘å¬ï¼›é‡å¤è°ƒç”¨æ— å‰¯ä½œç”¨ï¼ˆåœ°å€å˜äº†ä¸ç”¨é‡å¯ï¼‰ã€‚ */
     static synchronized void start(Context ctx) {
         if (running) {
             return;
@@ -68,10 +68,15 @@ final class TvHttpServer {
             try {
                 server.close();
             } catch (Exception ignored) {
-                // 关掉监听失败无所谓，进程退出时内核会回收
+                // å…³æŽ‰ç›‘å¬å¤±è´¥æ— æ‰€è°“ï¼Œè¿›ç¨‹é€€å‡ºæ—¶å†…æ ¸ä¼šå›žæ”¶
             }
             server = null;
         }
+    }
+
+    /** 看门狗用：监听线程是否还活着（不判断端口是否 bind 成功）。 */
+    static boolean isRunning() {
+        return running;
     }
 
     private static void loop() {
@@ -82,7 +87,7 @@ final class TvHttpServer {
                     s.setReuseAddress(true);
                     s.bind(new InetSocketAddress(PORT));
                     server = s;
-                    Log.i(TAG, "HTTP 接收端已监听 :" + PORT);
+                    Log.i(TAG, "HTTP æŽ¥æ”¶ç«¯å·²ç›‘å¬ :" + PORT);
                 }
                 final Socket sock = server.accept();
                 Thread worker = new Thread(new Runnable() {
@@ -97,7 +102,7 @@ final class TvHttpServer {
                 if (!running) {
                     return;
                 }
-                // 端口被占用 / 网卡抖动：歇一下再重试，别把小错误刷成死循环
+                // ç«¯å£è¢«å ç”¨ / ç½‘å¡æŠ–åŠ¨ï¼šæ­‡ä¸€ä¸‹å†é‡è¯•ï¼Œåˆ«æŠŠå°é”™è¯¯åˆ·æˆæ­»å¾ªçŽ¯
                 try {
                     Thread.sleep(1000);
                 } catch (InterruptedException ie) {
@@ -152,8 +157,25 @@ final class TvHttpServer {
             Map<String, String> params = parseQuery(query);
 
             if ("/ping".equals(path)) {
+                // base 是电视当前实际加载的服务器（动态探测结果），方便服务器/测试确认选服结果。
+                String base = appCtx == null ? ServerDialogActivity.DEFAULT_URL
+                        : appCtx.getSharedPreferences(ServerDialogActivity.PREFS, Context.MODE_PRIVATE)
+                        .getString(ServerDialogActivity.KEY_URL, ServerDialogActivity.DEFAULT_URL);
                 respond(sock, 200, "{\"app\":\"ocs-tv\",\"ver\":\"" + VER + "\",\"name\":\"" + escapeJson(Build.MODEL) + "\""
-                        + ",\"ip\":\"" + localIpv4() + "\",\"port\":" + PORT + "}");
+                        + ",\"ip\":\"" + localIpv4() + "\",\"port\":" + PORT
+                        + ",\"base\":\"" + escapeJson(base) + "\"}");
+                return;
+            }
+            if ("/open-wireless-display".equals(path)) {
+                // 只能「打开电视自带的投屏接收界面」：Miracast 走 Wi-Fi Direct，
+                // 真正的连接由手机与电视的系统完成，OCS 无法代劳（AOSP 也没有 sink API）。
+                respond(sock, 200, WirelessDisplay.open(appCtx));
+                return;
+            }
+            if ("/packages".equals(path)) {
+                // 调试用：电视装在用户手里，服务器看不到包列表；
+                // 需要确认投屏组件包名时，让电视自己报出来。
+                respond(sock, 200, WirelessDisplay.packages(appCtx, params.get("q")));
                 return;
             }
             if ("/play".equals(path) && "POST".equalsIgnoreCase(method)) {
@@ -169,12 +191,12 @@ final class TvHttpServer {
                 return;
             }
             if ("/state".equals(path)) {
-                // 调试用：当前播到哪、是否暂停、倍速多少（同步有没有生效一眼可见）
+                // è°ƒè¯•ç”¨ï¼šå½“å‰æ’­åˆ°å“ªã€æ˜¯å¦æš‚åœã€å€é€Ÿå¤šå°‘ï¼ˆåŒæ­¥æœ‰æ²¡æœ‰ç”Ÿæ•ˆä¸€çœ¼å¯è§ï¼‰
                 respond(sock, 200, PlayerActivity.stateJson());
                 return;
             }
             if ("/ctl".equals(path)) {
-                // 手机是遥控器：进度、播放/暂停、倍速都跟着手机走
+                // æ‰‹æœºæ˜¯é¥æŽ§å™¨ï¼šè¿›åº¦ã€æ’­æ”¾/æš‚åœã€å€é€Ÿéƒ½è·Ÿç€æ‰‹æœºèµ°
                 double pos = parseDouble(params.get("pos"), -1);
                 boolean paused = "1".equals(params.get("paused")) || "true".equals(params.get("paused"));
                 float rate = (float) parseDouble(params.get("rate"), 0);
@@ -186,7 +208,7 @@ final class TvHttpServer {
                 MAIN.post(new Runnable() {
                     @Override
                     public void run() {
-                        // 关掉正在播的播放器就是「停止投屏」；没在播就是空操作
+                        // å…³æŽ‰æ­£åœ¨æ’­çš„æ’­æ”¾å™¨å°±æ˜¯ã€Œåœæ­¢æŠ•å±ã€ï¼›æ²¡åœ¨æ’­å°±æ˜¯ç©ºæ“ä½œ
                         PlayerActivity.finishAll();
                     }
                 });
@@ -195,25 +217,25 @@ final class TvHttpServer {
             }
             respond(sock, 404, "{\"ok\":false}");
         } catch (Exception e) {
-            Log.w(TAG, "请求处理失败: " + e);
+            Log.w(TAG, "è¯·æ±‚å¤„ç†å¤±è´¥: " + e);
         } finally {
             try {
                 sock.close();
             } catch (Exception ignored) {
-                // 对端已断开，忽略
+                // å¯¹ç«¯å·²æ–­å¼€ï¼Œå¿½ç•¥
             }
         }
     }
 
-    /** 起播放器；ack 会在播放器拿到第一帧后自己发回去，所以这里只管把指令变成 Intent。 */
+    /** èµ·æ’­æ”¾å™¨ï¼›ack ä¼šåœ¨æ’­æ”¾å™¨æ‹¿åˆ°ç¬¬ä¸€å¸§åŽè‡ªå·±å‘å›žåŽ»ï¼Œæ‰€ä»¥è¿™é‡Œåªç®¡æŠŠæŒ‡ä»¤å˜æˆ Intentã€‚ */
     private static void play(final String file, final String base, final long seq) {
         final String playBase = (base == null || base.isEmpty()) ? ServerDialogActivity.DEFAULT_URL : base;
         MAIN.post(new Runnable() {
             @Override
             public void run() {
                 try {
-                    // 先关掉上一集：投屏是「跟着手机换台」，叠着开会在屏幕上留下两个播放器，
-                    // 后起的那个拿不到焦点、不会走 onPrepared，回执就永远等不到。
+                    // å…ˆå…³æŽ‰ä¸Šä¸€é›†ï¼šæŠ•å±æ˜¯ã€Œè·Ÿç€æ‰‹æœºæ¢å°ã€ï¼Œå ç€å¼€ä¼šåœ¨å±å¹•ä¸Šç•™ä¸‹ä¸¤ä¸ªæ’­æ”¾å™¨ï¼Œ
+                    // åŽèµ·çš„é‚£ä¸ªæ‹¿ä¸åˆ°ç„¦ç‚¹ã€ä¸ä¼šèµ° onPreparedï¼Œå›žæ‰§å°±æ°¸è¿œç­‰ä¸åˆ°ã€‚
                     PlayerActivity.finishAll();
                     Intent i = new Intent(appCtx, PlayerActivity.class);
                     i.putExtra("url", trimSlash(playBase) + "/obs/" + encodePath(file));
@@ -223,7 +245,7 @@ final class TvHttpServer {
                     i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     appCtx.startActivity(i);
                 } catch (Exception e) {
-                    Log.w(TAG, "起播放器失败: " + e);
+                    Log.w(TAG, "èµ·æ’­æ”¾å™¨å¤±è´¥: " + e);
                 }
             }
         });
@@ -241,7 +263,7 @@ final class TvHttpServer {
             out.write(bytes);
             out.flush();
         } catch (Exception ignored) {
-            // 客户端提前断开：没有需要清理的状态
+            // å®¢æˆ·ç«¯æå‰æ–­å¼€ï¼šæ²¡æœ‰éœ€è¦æ¸…ç†çš„çŠ¶æ€
         }
     }
 
@@ -314,8 +336,8 @@ final class TvHttpServer {
     }
 
     /**
-     * 本机的局域网 IPv4，随 /ping 一起报给服务器（服务器据此把地址显示/记录下来）。
-     * 优先真实网卡，避开回环、169.254 和 VPN 虚拟网卡；取不到就返回空串。
+     * æœ¬æœºçš„å±€åŸŸç½‘ IPv4ï¼Œéš /ping ä¸€èµ·æŠ¥ç»™æœåŠ¡å™¨ï¼ˆæœåŠ¡å™¨æ®æ­¤æŠŠåœ°å€æ˜¾ç¤º/è®°å½•ä¸‹æ¥ï¼‰ã€‚
+     * ä¼˜å…ˆçœŸå®žç½‘å¡ï¼Œé¿å¼€å›žçŽ¯ã€169.254 å’Œ VPN è™šæ‹Ÿç½‘å¡ï¼›å–ä¸åˆ°å°±è¿”å›žç©ºä¸²ã€‚
      */
     static String localIpv4() {
         try {

@@ -39,7 +39,7 @@ public class VideoListActivity extends Activity {
 
     private static final String PREFS = "ocs_tv";
     private static final String KEY_URL = "base_url";
-    private static final String DEFAULT_URL = "http://oas.dimond.top";
+    private static final String DEFAULT_URL = ServerDialogActivity.DEFAULT_URL;
 
     private final List<String[]> items = new ArrayList<>();   // [name, url, size]
     private BaseAdapter adapter;
@@ -173,7 +173,18 @@ public class VideoListActivity extends Activity {
             String err = null;
             final List<String[]> got = new ArrayList<>();
             try {
-                JSONObject root = new JSONObject(httpGet(base.replaceAll("/+$", "") + "/videos"));
+                String api = base.replaceAll("/+$", "") + "/videos";
+                String body;
+                try {
+                    body = httpGet(api);
+                } catch (Exception first) {
+                    // https 证书/协议在个别电视上不可用：换一次协议再试
+                    String alt = api.startsWith("https://") ? api.replaceFirst("^https://", "http://")
+                            : api.replaceFirst("^http://", "https://");
+                    if (alt.equals(api)) throw first;
+                    body = httpGet(alt);
+                }
+                JSONObject root = new JSONObject(body);
                 JSONArray arr = root.optJSONArray("videos");
                 if (arr != null) {
                     for (int i = 0; i < arr.length(); i++) {
@@ -187,7 +198,7 @@ public class VideoListActivity extends Activity {
                     }
                 }
             } catch (Exception e) {
-                err = e.getMessage();
+                err = e.getMessage() + "（" + base + "）";
             }
             final String ferr = err;
             ui.post(() -> {
@@ -233,7 +244,12 @@ public class VideoListActivity extends Activity {
         return super.onKeyDown(keyCode, event);
     }
 
+    /** 优先用调用方传进来的当前服务器，避免列表页拿着旧的默认值（oas）去拉 ods 的视频。 */
     private String baseUrl() {
+        String fromIntent = getIntent().getStringExtra("base");
+        if (fromIntent != null && !fromIntent.trim().isEmpty()) {
+            return fromIntent.trim();
+        }
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         return sp.getString(KEY_URL, DEFAULT_URL);
     }

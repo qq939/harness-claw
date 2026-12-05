@@ -42,7 +42,49 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/ocs-tv/build.ps1
 - `http://192.168.0.201/ocstv.apk`
 - `http://oas.dimond.top/ocstv.apk`（= `192.168.0.202`）
 
+## 动态服务器地址（v1.40，`TvHttpServer.VER = 1.14`）
+
+TV App 里不再写死 `192.168.0.209` / `192.168.8.114` 或任何固定网段，启动和打开服务器弹窗时都现场取：
+
+1. `GET https://ocs.dimond.top/api/net` → OCS 自己的 `lan_base` / `public_base`
+2. `GET https://ocs.dimond.top/api/servers` → ODS / OAS / OBS / 201 等实例的 `lan_base` / `public_base`
+
+拿到地址后对每台的 LAN、公网各做一次 HTTP health 探测（并行，连接 1.2–2.0 秒 / 读 1.5–2.5 秒；OCS 公网用 `/api/net`，其它实例用 `/health`）：
+
+- LAN 通 → 优先 LAN；LAN 不通 → 用公网；两个都不通 → 标「不可达」
+- 单个地址失败不影响其它实例；不扫网段、不遍历端口，只读上面两个公网 registry 接口
+- 弹窗里每格标 `内网` / `公网` / `不可达`；不可达的格子不展示地址，避免误导
+- 弹窗是实色深底（`#12161F`）+ 高对比文字，不再半透明
+- 启动时保留仍可达的已选地址；否则 ODS 优先、OCS 兜底；全挂才回退 `https://ocs.dimond.top`
+- 服务器地址仍写入原来的 `ocs_tv/base_url`，选择/保存/切换逻辑不变
+
+## 开机自启与保活（v1.39 起，v1.40 `TvHttpServer.VER = 1.14`）
+
+1.38 及以前，18099 和公网心跳只在 `TvActivity` 里启动，`onDestroy` 还会把它们停掉：
+电视一重启或 App 被系统回收，接收端就消失，只能在电视上手动再点一次 App。
+
+v1.39 把四条通道移进前台服务，结构如下：
+
+| 组件 | 作用 |
+|---|---|
+| `BootReceiver` | 收 `BOOT_COMPLETED` / `QUICKBOOT_POWERON` / `MY_PACKAGE_REPLACED`，`startForegroundService` |
+| `KeepAliveService` | 常驻通知的前台服务（`connectedDevice` 类型），持有 18099 / 心跳 / 长轮询 / WebSocket；`START_STICKY` + 45 秒看门狗 |
+| `KeepAliveJobService` | 15 分钟一次的持久化 Job 兜底（`setPersisted`，重启后仍在） |
+| `TvActivity` | 只负责界面；`onDestroy` 不再停通道，打开界面会顺手确认服务在跑 |
+
+其它变化：
+
+- `Announcer` 失败后 15 秒重试（原来固定 5 分钟），电视刚开机 Wi-Fi 还没起来时也能尽快补报
+- Android 13+ 首次打开 App 会请求通知权限；拒绝不影响前台服务，只是看不到常驻通知
+- Android 14 需要 `FOREGROUND_SERVICE_CONNECTED_DEVICE` + `CHANGE_WIFI_STATE` 才允许该类型前台服务
+
+仍然做不到的：
+
+- 用户在系统设置里「强行停止」App，或电视 ROM 的「自启动管理」禁止了本应用：广播不会送达，必须手动打开一次
+- 部分电视的「内存清理/一键加速」会杀前台服务；Job 只能做到最长 15 分钟后复活，不能保证秒级恢复
+
 ## 视频不走 WebView（v1.2）
+
 
 极米 M1 这类投影仪 WebView 解码能力弱，点标题进 `/video`、或点列表里的视频文件都会让渲染进程崩溃（表现为闪退）。
 
@@ -101,4 +143,4 @@ v1.1 起接管了 WebViewClient.onRenderProcessGone：渲染进程挂掉时不�
 
 - 还是 WebView 壳，页面本身不是为电视设计的；焦点框靠 JS 描边，个别元素（如纯文字）不可点
 - 视频播放依赖设备自带的 H.264/HLS 解码能力；个别盒子播不了 mkv
-- 没在真机上验证过遥控器手感（这台机器没有 TV/模拟器），逻辑用 Chromium + 真实页面模拟按键验证过
+- 仍依赖 WebView 壳和电视自带解码器；1.40 已在极米 XGIMI TV（Android 9，192.168.8.203）上验证动态选服、页面和视频列表，遥控器按键用 adb 注入方向键/OK 验证

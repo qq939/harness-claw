@@ -13,65 +13,107 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 
 /**
- * 轮询 OCS 的 /api/cast/current：手机在 OCS 页面点「投屏」后，电视自己拉 /obs/&lt;file&gt; 播放。
+ * 长轮询 OCS 的 /api/cast/wait：电视只挂一个请求，服务器有投屏指令/进度更新时立刻返回，
+ * 没有就等 25 秒超时再挂下一次。等价于「一次握手 + 推送」，比每 3 秒问一次省一个数量级。
  *
- * 不走 Cast / AirPlay，两端只要能访问同一台 OCS 就行（同网段、跨网段、走公网都可以）。
- * seq 变化才视为新指令，避免每 3 秒重复起播放器；file 为空表示停止投屏。
+ * 为什么不用 WebSocket：8.x 在 NAT 后面，服务器主动连不进去；长轮询由电视发起、连接一直挂着，
+ * 服务器写数据时连接已建立，既能穿透 NAT 又不用自己实现 WS 协议。
  */
 final class CastPoller {
 
-    private static final long INTERVAL_MS = 3000;
+    private static final long WAIT_SECONDS = 25;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     private static volatile boolean running;
     private static long lastSeq = -1;
     private static String baseUrl;
+    private static Context appCtx;
 
     private CastPoller() {
     }
 
-    /** 开始轮询；baseUrl 是 OCS 站点根地址（例如 http://192.168.0.201）。 */
+    /** 开始长轮询；baseUrl 是 OCS 站点根地址（例如 http://192.168.0.201）。 */
     static void start(Context ctx, String url) {
+        // 投屏通道固定公网 OCS；忽略调用方传入的本地/电视保存的旧 base
+        baseUrl = Announcer.PUBLIC_OCS_BASE;
         if (running) {
-            baseUrl = url;
             return;
         }
         running = true;
-        baseUrl = url;
         final Context app = ctx.getApplicationContext();
-        MAIN.postDelayed(new Runnable() {
+        appCtx = app;
+        new Thread(new Runnable() {
             @Override
             public void run() {
-                if (!running) {
-                    return;
-                }
-                final Context c = app;
-                new Thread(new Runnable() {
-                    @Override
-                    public void run() {
-                        pollOnce(c);
+                while (running) {
+                    long t0 = System.currentTimeMillis();
+                    try {
+                        waitOnce(app);
+                    } catch (Exception ignored) {
+                        // 网络抖动下一轮重连
                     }
-                }).start();
-                MAIN.postDelayed(this, INTERVAL_MS);
+                    // 服务器正常会挂满 25 秒；异常立刻返回时限速，避免打爆服务端
+                    long spent = System.currentTimeMillis() - t0;
+                    if (running && spent < 1000) {
+                        try { Thread.sleep(1200); } catch (InterruptedException ignored) { }
+                    }
+                }
             }
-        }, INTERVAL_MS);
+        }, "cast-wait").start();
     }
 
     static void stop() {
         running = false;
     }
 
-    private static void pollOnce(Context app) {
-        String base = baseUrl;
+    static boolean running() {
+        return running;
+    }
+
+    /** WebSocket 断开后恢复长轮询（复用之前的 Context）。 */
+    static void resume(String url) {
+        baseUrl = Announcer.PUBLIC_OCS_BASE;
+        if (running || appCtx == null) {
+            return;
+        }
+        start(appCtx, url);
+    }
+
+    /** WebSocket 通道收到投屏指令时调用：逻辑与长轮询一致，复用同一套 lastSeq 去重。 */
+    static void applyCast(String file, long seq, double pos, boolean paused, float rate) {
+        if (file == null || file.isEmpty()) {
+            lastSeq = seq;
+            MAIN.post(new Runnable() {
+                @Override
+                public void run() {
+                    PlayerActivity.finishAll();
+                }
+            });
+            return;
+        }
+        if (seq != lastSeq) {
+            lastSeq = seq;
+            if (appCtx != null && baseUrl != null) {
+                startPlayer(appCtx, baseUrl, file, seq);
+            }
+            return;
+        }
+        if (pos >= 0) {
+            PlayerActivity.remote(pos, paused, rate);
+        }
+    }
+
+    private static void waitOnce(Context app) {
+        final String base = baseUrl;
         if (base == null) {
             return;
         }
         HttpURLConnection conn = null;
         try {
-            URL u = new URL(trimSlash(base) + "/api/cast/current");
+            URL u = new URL(trimSlash(base) + "/api/cast/wait?timeout=" + WAIT_SECONDS);
             conn = (HttpURLConnection) u.openConnection();
-            conn.setConnectTimeout(3000);
-            conn.setReadTimeout(3000);
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout((int) (WAIT_SECONDS * 1000 + 10000));
             conn.setRequestProperty("Cache-Control", "no-store");
             StringBuilder sb = new StringBuilder();
             BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
@@ -84,38 +126,61 @@ final class CastPoller {
                 reader.close();
             }
             JSONObject obj = new JSONObject(sb.toString());
-            long seq = obj.optLong("seq", 0);
-            String file = obj.optString("file", "");
-            if (seq == lastSeq) {
+            String type = obj.optString("type", "");
+            final long seq = obj.optLong("seq", 0);
+            final String file = obj.isNull("file") ? "" : obj.optString("file", "");
+            final double pos = obj.optDouble("pos", -1);
+            final boolean paused = obj.optBoolean("paused", false);
+            final float rate = (float) obj.optDouble("rate", 0);
+
+            if ("cast".equals(type)) {
+                if (file == null || file.isEmpty()) {
+                    lastSeq = seq;
+                    MAIN.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            PlayerActivity.finishAll();
+                        }
+                    });
+                    return;
+                }
+                if (seq != lastSeq) {
+                    lastSeq = seq;
+                    startPlayer(app, base, file, seq);
+                } else if (pos >= 0) {
+                    PlayerActivity.remote(pos, paused, rate);
+                }
                 return;
             }
-            lastSeq = seq;
-            if (file == null || file.isEmpty()) {
-                return;   // 停止投屏
+            if ("ctl".equals(type)) {
+                PlayerActivity.remote(pos, paused, rate);
             }
-            final String url = trimSlash(base) + "/obs/" + TvHttpServer.encodePath(file);
-            final String name = file;
-            MAIN.post(new Runnable() {
-                @Override
-                public void run() {
-                    // 轮询通道和推送通道可能同时到；先关掉上一集，避免播放器叠在一起
-                    PlayerActivity.finishAll();
-                    Intent i = new Intent(app, PlayerActivity.class);
-                    i.putExtra("url", url);
-                    i.putExtra("name", name);
-                    i.putExtra("base", base);
-                    i.putExtra("seq", seq);
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    app.startActivity(i);
-                }
-            });
         } catch (Exception ignored) {
-            // 网络抖动 / 服务器没起来时静默跳过，下一轮再试
+            // 网络抖动 / 服务器没起来时静默跳过，下一轮再连
         } finally {
             if (conn != null) {
                 conn.disconnect();
             }
         }
+    }
+
+    private static void startPlayer(Context app, final String base, final String file, final long seq) {
+        final String url = trimSlash(base) + "/obs/" + TvHttpServer.encodePath(file);
+        final String name = file;
+        MAIN.post(new Runnable() {
+            @Override
+            public void run() {
+                // 推送通道和长轮询可能同时到；先关掉上一集，避免播放器叠在一起
+                PlayerActivity.finishAll();
+                Intent i = new Intent(app, PlayerActivity.class);
+                i.putExtra("url", url);
+                i.putExtra("name", name);
+                i.putExtra("base", base);
+                i.putExtra("seq", seq);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                app.startActivity(i);
+            }
+        });
     }
 
     private static String trimSlash(String s) {

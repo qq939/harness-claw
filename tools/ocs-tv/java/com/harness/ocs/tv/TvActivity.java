@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -61,13 +62,52 @@ public class TvActivity extends Activity {
         root.setBackgroundColor(Color.BLACK);
         setContentView(root);
 
-        loadedBase = baseUrl();
-        installWebView(loadedBase);        // 手机在 OCS 里点「投屏」后，电视自己拉流播放（轮询 /api/cast/current）
-        CastPoller.start(this, loadedBase);
-        // 常驻接收端：服务器按需探测这个端口判断在线，并直接推 /play 过来。
-        // 启动时报一次地址（只一次，不是心跳）——之后待机零流量。
-        TvHttpServer.start(this);
-        Announcer.announceOnce(this, loadedBase, "启动");
+        // 保活服务持有所有通道：打开界面只是「顺带」把服务确认拉起一次，
+        // 关掉界面/划掉最近任务都不再停 18099 和心跳
+        KeepAliveService.start(this);
+        requestNotificationPermission();
+
+        // 公网报到 + 投屏通道都固定公网 OCS：与选服/内网可达性/电视保存的旧 base 无关
+        Announcer.start(this);
+        CastPoller.start(this, Announcer.PUBLIC_OCS_BASE);
+        TvWsClient.start(Announcer.PUBLIC_OCS_BASE);
+
+        // 每次进入都从 OCS 公网 registry 动态取地址并探测：保留仍可达的旧选择，
+        // 否则 ODS 优先、OCS 兜底；全部不可达才回退公网 OCS。地址不再写死。
+        String savedUrl = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_URL, "");
+        final String saved = savedUrl == null ? "" : savedUrl;
+        new Thread(() -> {
+            ServerRegistry.Snapshot snap = ServerRegistry.discover(true);
+            // registry 本轮全挂时别把旧的可用地址覆盖成公网兜底：先沿用已保存地址，
+            // 没有保存过才用默认公网；成功时才写回动态选服结果。
+            final String pick = snap != null ? snap.pick(saved)
+                    : (saved.isEmpty() ? DEFAULT_URL : saved);
+            final String label = snap != null ? snap.describe(pick) : "缓存/默认 " + pick;
+            if (snap != null) {
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_URL, pick).apply();
+            }
+            android.util.Log.i("OCS-TV", "auto pick -> " + label);
+            ui.post(() -> {
+                android.widget.Toast.makeText(this, "服务器：" + label, android.widget.Toast.LENGTH_LONG).show();
+                loadedBase = pick;
+                installWebView(loadedBase);
+                // 投屏通道已在 onCreate 固定到公网 OCS，这里不再用 loadedBase 启动，避免连到旧 0 段地址
+                TvHttpServer.start(this);
+            });
+        }, "discover-server").start();
+    }
+
+    /** 前台服务的常驻通知在 Android 13+ 要用户授权；拒绝也能跑，只是通知不显示。 */
+    private void requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) {
+            return;
+        }
+        try {
+            if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1001);
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -75,6 +115,7 @@ public class TvActivity extends Activity {
         super.onResume();
         hideSystemUi();
         // 从「切换服务器」回来：地址变了就重载
+        if (loadedBase == null) return;      // 自动选服还没完成，别用旧地址重载
         String now = baseUrl();
         if (web != null && !now.equals(loadedBase)) {
             loadedBase = now;
@@ -121,7 +162,7 @@ public class TvActivity extends Activity {
         s.setBuiltInZoomControls(false);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-        s.setUserAgentString(s.getUserAgentString() + " ocsTV/1.3");
+        s.setUserAgentString(s.getUserAgentString() + " ocsTV/1.40");
         s.setTextZoom(130);          // 电视上看不清小字，整体放大
         s.setSupportZoom(false);
 
@@ -182,7 +223,9 @@ public class TvActivity extends Activity {
         String lower = path.toLowerCase();
 
         if ("/video".equals(path) || "/video/".equals(path)) {
-            startActivity(new Intent(this, VideoListActivity.class));
+            Intent li = new Intent(this, VideoListActivity.class);
+            li.putExtra("base", base());      // 用当前服务器，别退回默认的 oas
+            startActivity(li);
             return true;
         }
         if (lower.startsWith("/preview/")) {
@@ -191,7 +234,16 @@ public class TvActivity extends Activity {
                 playVideo(base() + "/obs/" + Uri.encode(name), name);
                 return true;
             }
-            return false;
+            // 图片预览走原生 Activity：等比缩放，返回键直接回主画面。
+            // 注意：/preview/<name> 是 HTML 包装页，图片本体在 /obs/<name>，
+            // 直接拿 /preview 去解码会得到 "解码失败"。
+            Intent iv = new Intent(this, ImagePreviewActivity.class);
+            iv.putExtra("base", base());                  // 用于拉图片序列 + 拼 /obs 地址
+            iv.putExtra("url", base() + "/obs/" + Uri.encode(name));
+            iv.putExtra("fallback", base() + path);
+            iv.putExtra("name", name);
+            startActivity(iv);
+            return true;
         }
         if (isVideoName(lower)) {
             playVideo(url, nameOf(path));
@@ -307,8 +359,8 @@ public class TvActivity extends Activity {
 
     private void confirmExit() {
         new AlertDialog.Builder(this)
-                .setMessage("退出 ocs TV？")
-                .setPositiveButton("退出", (d, w) -> finish())
+                .setMessage("关闭 ocs TV 界面？\n投屏接收端（18099）会在后台继续运行")
+                .setPositiveButton("关闭界面", (d, w) -> finish())
                 .setNegativeButton("留下", null)
                 .show();
     }
@@ -328,8 +380,8 @@ public class TvActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        CastPoller.stop();
-        TvHttpServer.stop();
+        // 注意：通道（18099 / 心跳 / 投屏轮询 / WS）已交给 KeepAliveService 持有，
+        // 关界面时不能停，否则电视看着看着就再也收不到投屏了。
         if (web != null) {
             root.removeView(web);
             web.destroy();
