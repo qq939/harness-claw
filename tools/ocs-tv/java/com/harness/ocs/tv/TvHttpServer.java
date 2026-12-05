@@ -33,7 +33,7 @@ import java.util.Map;
 final class TvHttpServer {
 
     static final int PORT = 18099;
-    static final String VER = "1.14";
+    static final String VER = "1.15";
     private static final String TAG = "ocs-tv";
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -156,6 +156,12 @@ final class TvHttpServer {
             }
             Map<String, String> params = parseQuery(query);
 
+            if ("/registry".equals(path)) {
+                // 只读 TV 内存里的最近一次 registry 解析/探测结果；不发任何新请求。
+                // 测试用它断言固定顺序、每台解析地址、201 未探测且不在 probe targets 里。
+                respond(sock, 200, ServerRegistry.snapshotJson());
+                return;
+            }
             if ("/ping".equals(path)) {
                 // base 是电视当前实际加载的服务器（动态探测结果），方便服务器/测试确认选服结果。
                 String base = appCtx == null ? ServerDialogActivity.DEFAULT_URL

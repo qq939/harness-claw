@@ -12,10 +12,10 @@ import java.net.URL;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -27,17 +27,25 @@ import java.util.concurrent.TimeUnit;
  *
  * <pre>
  *   GET https://ocs.dimond.top/api/net      -> OCS 自己的 lan_base / public_base
- *   GET https://ocs.dimond.top/api/servers  -> ODS/OAS/OBS/201... 的 lan_base / public_base
+ *   GET https://ocs.dimond.top/api/servers  -> OAS/OBS/OCS/ODS/201... 的 lan_base / public_base
  * </pre>
  *
- * 拿到地址后对每台的 LAN、公网分别做一次 HTTP health 探测（并行、短超时）：
- * LAN 通就用 LAN，LAN 不通再用公网；两个都不通标记「不可达」，UI 不展示它的地址。
- * 只读上面两个 registry 接口，不做网段扫描、不遍历端口。
+ * 列表顺序是用户定的固定顺序：oas / obs / ocs / ods / 201 / 202。
+ * 不按可达性、名称、字典序、Map 顺序或探测结果重排。
+ *
+ * 每条 registry 记录都保留，LAN/公网分别探测；LAN 通优先用 LAN，LAN 不通再用公网。
+ * 201 是硬边界：绝不发任何 HTTP（不 health、不 ping、不测试），只展示 registry 地址。
+ * OCS registry 把 202 合并进 oas（oas.lan_base 指向 192.168.0.202）；为了不丢历史
+ * 列表里的 202 项，这里从 oas 的 LAN 地址还原一个独立的 202 列表项并单独探测。
  */
 final class ServerRegistry {
 
     private static final String TAG = "OCS-TV";
     static final String REGISTRY_BASE = "https://ocs.dimond.top";
+
+    /** 用户原话固定的列表顺序（E14 + E44），不允许按其它维度重排。 */
+    static final String ORDER_LABEL = "oas/obs/ocs/ods/201/202";
+    private static final String[] FIXED_ORDER = {"oas", "obs", "ocs", "ods", "201", "202"};
 
     private static final int CONNECT_LAN_MS = 1200;
     private static final int READ_LAN_MS = 1500;
@@ -45,6 +53,8 @@ final class ServerRegistry {
     private static final int READ_PUBLIC_MS = 2500;
 
     private static volatile Snapshot lastGood;
+    private static volatile Snapshot lastResult;
+    private static volatile String lastProbeAudit = "";
 
     private ServerRegistry() {
     }
@@ -54,6 +64,8 @@ final class ServerRegistry {
         final String name;
         final String lan;
         final String pub;
+        /** 201 为 false：只保留 registry 信息，任何代码路径都不允许探测它。 */
+        final boolean probe;
         volatile boolean lanOk;
         volatile boolean pubOk;
         volatile int lanMs;
@@ -63,10 +75,24 @@ final class ServerRegistry {
             this.name = name;
             this.lan = clean(lan);
             this.pub = clean(pub);
+            this.probe = !"201".equalsIgnoreCase(name);
+        }
+
+        Endpoint copy() {
+            Endpoint e = new Endpoint(name, lan, pub);
+            e.lanOk = lanOk;
+            e.pubOk = pubOk;
+            e.lanMs = lanMs;
+            e.pubMs = pubMs;
+            return e;
         }
 
         boolean reachable() {
-            return lanOk || pubOk;
+            return probe && (lanOk || pubOk);
+        }
+
+        boolean selectable() {
+            return reachable();
         }
 
         String selectedUrl() {
@@ -75,10 +101,15 @@ final class ServerRegistry {
             return "";
         }
 
-        String selectedKind() {
+        String status() {
+            if (!probe) return "未探测（201 禁测）";
             if (lanOk && !lan.isEmpty()) return "内网";
             if (pubOk && !pub.isEmpty()) return "公网";
             return "不可达";
+        }
+
+        String selectedKind() {
+            return status();
         }
     }
 
@@ -105,12 +136,13 @@ final class ServerRegistry {
         String describe(String url) {
             Endpoint e = find(url);
             if (e == null) return "默认公网 " + url;
-            return e.name + " " + e.selectedKind() + " " + url;
+            return e.name + " " + e.status() + " " + url;
         }
 
         /**
          * 启动自动选服：已保存的地址所属实例仍可达就保留该实例（同实例内仍 LAN 优先），
          * 否则按 ODS -> OCS -> 任意可达 的顺序挑；全挂时回退公网 OCS。
+         * 201 永远不参与自动选服，避免 TV 启动时对它发页面/探测请求。
          */
         String pick(String saved) {
             String s = clean(saved);
@@ -118,20 +150,20 @@ final class ServerRegistry {
                 Endpoint e = find(s);
                 // OCS 是 registry/API 入口，不作为默认播放页；旧版启动本来也总是先选 ODS。
                 // 其它实例（OAS/OBS/ODS/201…）如果用户选过且仍可达，就保留。
-                if (e != null && e.reachable() && !"ocs".equalsIgnoreCase(e.name)) {
+                if (e != null && e.selectable() && !"ocs".equalsIgnoreCase(e.name)) {
                     return e.selectedUrl();
                 }
             }
             String[] prefer = {"ods", "ocs"};
             for (String name : prefer) {
                 for (Endpoint e : servers) {
-                    if (name.equalsIgnoreCase(e.name) && e.reachable()) {
+                    if (name.equalsIgnoreCase(e.name) && e.selectable()) {
                         return e.selectedUrl();
                     }
                 }
             }
             for (Endpoint e : servers) {
-                if (e.reachable()) return e.selectedUrl();
+                if (e.selectable()) return e.selectedUrl();
             }
             return REGISTRY_BASE;
         }
@@ -143,20 +175,34 @@ final class ServerRegistry {
             }
             return n;
         }
+
+        int probedCount() {
+            int n = 0;
+            for (Endpoint e : servers) {
+                if (e.probe) n++;
+            }
+            return n;
+        }
+
+        int unprobedCount() {
+            return servers.size() - probedCount();
+        }
     }
 
     /** 允许强制刷新；打开服务器弹窗时 force=true，启动时也 force=true。 */
     static synchronized Snapshot discover(boolean force) {
         Snapshot cached = lastGood;
         if (!force && cached != null && System.currentTimeMillis() - cached.at < 60000L) {
+            lastResult = cached;
             return cached;
         }
         Exception last = null;
         // 电视刚开机/刚装完 APK 时 Wi-Fi 可能还没就绪，失败后短等再试一次。
         for (int attempt = 0; attempt < 2; attempt++) {
             try {
-                Snapshot fresh = fetchAndProbe();
+                Snapshot fresh = fetchAndProbe(cached);
                 lastGood = fresh;
+                lastResult = fresh;
                 return fresh;
             } catch (Exception e) {
                 last = e;
@@ -172,18 +218,23 @@ final class ServerRegistry {
         }
         Log.w(TAG, "registry discover failed: " + last);
         if (cached != null) {
-            return new Snapshot(cached.servers, true, cached.at);
+            Snapshot stale = new Snapshot(cached.servers, true, cached.at);
+            lastResult = stale;
+            return stale;
         }
+        lastProbeAudit = "registry unavailable; no HTTP probe";
+        lastResult = null;
         return null;
     }
 
-    private static Snapshot fetchAndProbe() throws Exception {
-        Map<String, Endpoint> map = new LinkedHashMap<>();
+    private static Snapshot fetchAndProbe(Snapshot cached) throws Exception {
+        List<Endpoint> list = new ArrayList<>();
         String ocsLan = "";
         String ocsPub = REGISTRY_BASE;
-        boolean anyApi = false;
+        String serversOcsLan = "";
+        String serversOcsPub = "";
+        boolean serversOk = false;
 
-        // 两个接口互不依赖：其中一个失败仍保留另一个的结果。
         try {
             String body = httpGet(REGISTRY_BASE + "/api/net",
                     CONNECT_PUBLIC_MS, READ_PUBLIC_MS);
@@ -191,7 +242,6 @@ final class ServerRegistry {
             ocsLan = clean(net.optString("lan_base", ""));
             String p = clean(net.optString("public_base", ""));
             if (!p.isEmpty()) ocsPub = p;
-            anyApi = true;
             Log.i(TAG, "registry /api/net ocs lan=" + ocsLan + " public=" + ocsPub);
         } catch (Exception e) {
             Log.w(TAG, "registry /api/net failed: " + e);
@@ -201,65 +251,112 @@ final class ServerRegistry {
             String body = httpGet(REGISTRY_BASE + "/api/servers",
                     CONNECT_PUBLIC_MS, READ_PUBLIC_MS);
             JSONObject root = new JSONObject(body);
+            if (!root.optBoolean("ok", true)) {
+                throw new Exception("servers ok=false");
+            }
             JSONArray arr = root.optJSONArray("servers");
-            if (arr != null) {
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject o = arr.optJSONObject(i);
-                    if (o == null) continue;
-                    String name = o.optString("name", "").trim();
-                    if (name.isEmpty()) continue;
-                    String lan = clean(o.optString("lan_base", ""));
-                    String pub = clean(o.optString("public_base", ""));
-                    if ("ocs".equalsIgnoreCase(name)) {
-                        if (ocsLan.isEmpty()) ocsLan = lan;
-                        if (ocsPub.isEmpty() || REGISTRY_BASE.equals(ocsPub)) {
-                            if (!pub.isEmpty()) ocsPub = pub;
-                        }
-                    } else {
-                        map.put(name, new Endpoint(name, lan, pub));
-                    }
+            if (arr == null) throw new Exception("servers[] missing");
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String name = o.optString("name", "").trim();
+                if (name.isEmpty()) continue;
+                String lan = clean(o.optString("lan_base", ""));
+                String pub = clean(o.optString("public_base", ""));
+                if ("ocs".equalsIgnoreCase(name)) {
+                    if (serversOcsLan.isEmpty()) serversOcsLan = lan;
+                    if (serversOcsPub.isEmpty()) serversOcsPub = pub;
+                } else {
+                    list.add(new Endpoint(name, lan, pub));
                 }
             }
-            anyApi = true;
-            Log.i(TAG, "registry /api/servers n=" + (arr == null ? 0 : arr.length()));
+            if (arr.length() == 0) throw new Exception("servers[] empty");
+            serversOk = true;
+            Log.i(TAG, "registry /api/servers n=" + arr.length());
         } catch (Exception e) {
             Log.w(TAG, "registry /api/servers failed: " + e);
         }
 
-        if (!anyApi) throw new Exception("both registry APIs failed");
+        // 关键：/api/net 成功而 /api/servers 失败时，绝不能返回一个只有 OCS 的“新快照”
+        // 覆盖 lastGood。那正是 1.40 列表突然只剩 OCS 的根因。
+        if (!serversOk) {
+            throw new Exception("servers registry unavailable; keep last good list");
+        }
 
-        map.put("ocs", new Endpoint("ocs", ocsLan, ocsPub));
-        List<Endpoint> list = new ArrayList<>(map.values());
-        Collections.sort(list, new Comparator<Endpoint>() {
-            @Override
-            public int compare(Endpoint a, Endpoint b) {
-                int ra = rank(a.name);
-                int rb = rank(b.name);
-                if (ra != rb) return ra - rb;
-                return a.name.compareToIgnoreCase(b.name);
+        if (ocsLan.isEmpty()) ocsLan = serversOcsLan;
+        if (ocsPub.isEmpty() || REGISTRY_BASE.equals(ocsPub)) {
+            if (!serversOcsPub.isEmpty()) ocsPub = serversOcsPub;
+        }
+        list.add(new Endpoint("ocs", ocsLan, ocsPub));
+
+        // registry 暂时少返回某一台时，用上次的完整快照补回来，补回来的项会重新探测。
+        // 用户要求“所有服务端都保留、不可达只标记不能删除”，不能因一次缺项就删掉。
+        Set<String> seen = new HashSet<>();
+        for (Endpoint e : list) seen.add(e.name.toLowerCase(Locale.US));
+        if (cached != null) {
+            for (Endpoint old : cached.servers) {
+                if (!seen.contains(old.name.toLowerCase(Locale.US))) {
+                    list.add(old.copy());
+                    seen.add(old.name.toLowerCase(Locale.US));
+                }
             }
-        });
+        }
 
+        // OCS registry 只登记了 oas（lan_base=http://192.168.0.202:80），历史列表里的
+        // 202 被合并掉了。按用户固定列表补回 202：只复用 oas 的 202 LAN，不伪造公网。
+        if (!seen.contains("202")) {
+            Endpoint oas = findByName(list, "oas");
+            if (oas != null && "192.168.0.202".equals(hostOf(oas.lan))) {
+                list.add(new Endpoint("202", oas.lan, ""));
+                Log.i(TAG, "registry alias 202 <- oas lan=" + oas.lan);
+            }
+        }
+
+        sortFixedOrder(list);
         probeAll(list);
         return new Snapshot(list, false, System.currentTimeMillis());
     }
 
-    private static int rank(String name) {
-        String n = name.toLowerCase(Locale.US);
-        if ("ocs".equals(n)) return 0;
-        if ("ods".equals(n)) return 1;
-        if ("oas".equals(n)) return 2;
-        if ("obs".equals(n)) return 3;
-        if ("201".equals(n)) return 4;
-        if ("202".equals(n)) return 5;
-        return 10;
+    private static Endpoint findByName(List<Endpoint> list, String name) {
+        for (Endpoint e : list) {
+            if (name.equalsIgnoreCase(e.name)) return e;
+        }
+        return null;
     }
 
-    /** LAN / 公网并行探测；单个失败只影响那一个格子。 */
+    /**
+     * 固定顺序，不按可达性/字典序/Map 顺序。未知项 rank 相同，Collections.sort 稳定，
+     * 因此保持 registry 原始顺序追加在末尾。
+     */
+    private static void sortFixedOrder(List<Endpoint> list) {
+        Collections.sort(list, new Comparator<Endpoint>() {
+            @Override
+            public int compare(Endpoint a, Endpoint b) {
+                return rank(a.name) - rank(b.name);
+            }
+        });
+    }
+
+    private static int rank(String name) {
+        String n = name.toLowerCase(Locale.US);
+        for (int i = 0; i < FIXED_ORDER.length; i++) {
+            if (FIXED_ORDER[i].equals(n)) return i;
+        }
+        return FIXED_ORDER.length;
+    }
+
+    /** LAN / 公网并行探测；201 跳过（零 HTTP）；单个失败只影响那一个格子。 */
     private static void probeAll(List<Endpoint> list) {
+        StringBuilder audit = new StringBuilder();
         List<Callable<Void>> tasks = new ArrayList<>();
         for (final Endpoint e : list) {
+            if (!e.probe) {
+                audit.append(e.name).append("=SKIP(201禁测，零HTTP); ");
+                Log.i(TAG, "probe " + e.name + " SKIP registry-only, no HTTP");
+                continue;
+            }
             if (!e.lan.isEmpty()) {
+                audit.append(e.name).append(":LAN=").append(e.lan).append("; ");
                 tasks.add(new Callable<Void>() {
                     @Override
                     public Void call() {
@@ -273,6 +370,7 @@ final class ServerRegistry {
                 });
             }
             if (!e.pub.isEmpty() && !e.pub.equals(e.lan)) {
+                audit.append(e.name).append(":PUB=").append(e.pub).append("; ");
                 tasks.add(new Callable<Void>() {
                     @Override
                     public Void call() {
@@ -286,6 +384,8 @@ final class ServerRegistry {
                 });
             }
         }
+        lastProbeAudit = audit.toString().trim();
+        Log.i(TAG, "probe targets: " + lastProbeAudit);
         if (tasks.isEmpty()) return;
 
         ExecutorService pool = Executors.newFixedThreadPool(Math.min(8, tasks.size()));
@@ -304,8 +404,13 @@ final class ServerRegistry {
     /**
      * 短超时 HTTP health。OCS 公网首页/health 在反代上会挂，所以 OCS 公网用 /api/net；
      * OCS 内网先 /health，再退 /api/net。其它实例统一 /health。
+     * 201 是硬边界：即使未来有人误调用，这里也直接返回，绝不建连接。
      */
     private static boolean probe(String name, String base, boolean lan) {
+        if ("201".equalsIgnoreCase(name)) {
+            Log.e(TAG, "BLOCKED HTTP probe to 201: " + base);
+            return false;
+        }
         String[] paths;
         if ("ocs".equalsIgnoreCase(name)) {
             paths = lan ? new String[]{"/health", "/api/net"}
@@ -330,7 +435,7 @@ final class ServerRegistry {
             c.setInstanceFollowRedirects(true);
             c.setUseCaches(false);
             c.setRequestProperty("Accept", "application/json,text/plain,*/*");
-            c.setRequestProperty("User-Agent", "ocsTV/1.40");
+            c.setRequestProperty("User-Agent", "ocsTV/1.41");
             int code = c.getResponseCode();
             drain(code >= 400 ? c.getErrorStream() : c.getInputStream());
             return code >= 200 && code < 400;
@@ -350,7 +455,7 @@ final class ServerRegistry {
             c.setInstanceFollowRedirects(true);
             c.setUseCaches(false);
             c.setRequestProperty("Accept", "application/json");
-            c.setRequestProperty("User-Agent", "ocsTV/1.40");
+            c.setRequestProperty("User-Agent", "ocsTV/1.41");
             int code = c.getResponseCode();
             if (code < 200 || code >= 400) {
                 drain(c.getErrorStream());
@@ -403,5 +508,51 @@ final class ServerRegistry {
         while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
         if (!s.startsWith("http://") && !s.startsWith("https://")) return "";
         return s;
+    }
+
+    private static String hostOf(String base) {
+        try {
+            return new URL(clean(base)).getHost();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** 给 TV 本机 /registry 调试端点用：完整解析/探测结果，不触发任何新请求。 */
+    static String snapshotJson() {
+        Snapshot s = lastResult != null ? lastResult : lastGood;
+        JSONObject root = new JSONObject();
+        try {
+            root.put("ok", s != null);
+            root.put("order_expected", ORDER_LABEL);
+            root.put("probe_audit", lastProbeAudit);
+            root.put("stale", s != null && s.stale);
+            root.put("at", s == null ? 0L : s.at);
+            root.put("count", s == null ? 0 : s.servers.size());
+            root.put("probed_count", s == null ? 0 : s.probedCount());
+            root.put("reachable_count", s == null ? 0 : s.reachableCount());
+            root.put("unprobed_count", s == null ? 0 : s.unprobedCount());
+            JSONArray arr = new JSONArray();
+            if (s != null) {
+                for (Endpoint e : s.servers) {
+                    JSONObject o = new JSONObject();
+                    o.put("name", e.name);
+                    o.put("lan", e.lan);
+                    o.put("public", e.pub);
+                    o.put("probed", e.probe);
+                    o.put("lan_ok", e.lanOk);
+                    o.put("pub_ok", e.pubOk);
+                    o.put("reachable", e.reachable());
+                    o.put("selectable", e.selectable());
+                    o.put("status", e.status());
+                    o.put("selected", e.selectedUrl());
+                    arr.put(o);
+                }
+            }
+            root.put("servers", arr);
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":\"json\"}";
+        }
+        return root.toString();
     }
 }

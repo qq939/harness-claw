@@ -42,23 +42,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/ocs-tv/build.ps1
 - `http://192.168.0.201/ocstv.apk`
 - `http://oas.dimond.top/ocstv.apk`（= `192.168.0.202`）
 
-## 动态服务器地址（v1.40，`TvHttpServer.VER = 1.14`）
+## 动态服务器地址（v1.41，`TvHttpServer.VER = 1.15`）
 
 TV App 里不再写死 `192.168.0.209` / `192.168.8.114` 或任何固定网段，启动和打开服务器弹窗时都现场取：
 
 1. `GET https://ocs.dimond.top/api/net` → OCS 自己的 `lan_base` / `public_base`
-2. `GET https://ocs.dimond.top/api/servers` → ODS / OAS / OBS / 201 等实例的 `lan_base` / `public_base`
+2. `GET https://ocs.dimond.top/api/servers` → OAS / OBS / OCS / ODS / 201 等实例的 `lan_base` / `public_base`
 
-拿到地址后对每台的 LAN、公网各做一次 HTTP health 探测（并行，连接 1.2–2.0 秒 / 读 1.5–2.5 秒；OCS 公网用 `/api/net`，其它实例用 `/health`）：
+列表顺序是用户指定的固定顺序，不按可达性、名称、字典序、Map 顺序或探测结果重排：
 
-- LAN 通 → 优先 LAN；LAN 不通 → 用公网；两个都不通 → 标「不可达」
-- 单个地址失败不影响其它实例；不扫网段、不遍历端口，只读上面两个公网 registry 接口
-- 弹窗里每格标 `内网` / `公网` / `不可达`；不可达的格子不展示地址，避免误导
-- 弹窗是实色深底（`#12161F`）+ 高对比文字，不再半透明
+`oas → obs → ocs → ods → 201 → 202`
+
+- 每条 registry 记录都保留；`/api/servers` 本轮失败时沿用上一份完整列表，绝不用“只有 OCS”的半份结果覆盖
+- OCS registry 把 202 合并进 `oas`（`oas.lan_base` 指向 `192.168.0.202`）；TV 从 oas 的 202 LAN 还原独立 `202` 列表项并单独探测，历史列表不丢 202
+- 每台的 LAN/公网分别探测（并行，连接 1.2–2.0 秒 / 读 1.5–2.5 秒；OCS 公网用 `/api/net`，其它实例用 `/health`）
+- LAN 通 → 优先 LAN；LAN 不通 → 用公网；两个都不通 → 地址仍展示并标「不可达 · 保留」，不删除
+- **201 是硬边界**：不发任何 health/ping/页面/测试 HTTP，只展示 registry 地址，状态固定「未探测（201 禁测）」；自动选服也不会选 201
+- 弹窗每格都有真实地址和状态（`内网` / `公网` / `不可达` / `未探测（201 禁测）`），实色深底（`#12161F`）+ 高对比文字
 - 启动时保留仍可达的已选地址；否则 ODS 优先、OCS 兜底；全挂才回退 `https://ocs.dimond.top`
 - 服务器地址仍写入原来的 `ocs_tv/base_url`，选择/保存/切换逻辑不变
+- `/registry` 只读 TV 内存中的解析/探测快照，供测试断言顺序、地址、状态和 201 零请求；测试：`tools/ocs-tv/test-registry.ps1`
 
-## 开机自启与保活（v1.39 起，v1.40 `TvHttpServer.VER = 1.14`）
+## 开机自启与保活（v1.39 起，v1.41 `TvHttpServer.VER = 1.15`）
 
 1.38 及以前，18099 和公网心跳只在 `TvActivity` 里启动，`onDestroy` 还会把它们停掉：
 电视一重启或 App 被系统回收，接收端就消失，只能在电视上手动再点一次 App。
@@ -143,4 +148,4 @@ v1.1 起接管了 WebViewClient.onRenderProcessGone：渲染进程挂掉时不�
 
 - 还是 WebView 壳，页面本身不是为电视设计的；焦点框靠 JS 描边，个别元素（如纯文字）不可点
 - 视频播放依赖设备自带的 H.264/HLS 解码能力；个别盒子播不了 mkv
-- 仍依赖 WebView 壳和电视自带解码器；1.40 已在极米 XGIMI TV（Android 9，192.168.8.203）上验证动态选服、页面和视频列表，遥控器按键用 adb 注入方向键/OK 验证
+- 仍依赖 WebView 壳和电视自带解码器；1.41 已在极米 XGIMI TV（Android 9，192.168.8.203）上验证固定顺序、全部 registry 项保留、OCS/ODS/OAS/OBS/202 实际探测可达、201 未探测/零 HTTP，遥控器按键用 adb 注入方向键/OK 验证

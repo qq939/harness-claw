@@ -96,7 +96,7 @@ public class ServerDialogActivity extends Activity {
                 w.setBackgroundDrawable(new ColorDrawable(BG));
                 w.setDimAmount(0.88f);
                 w.setGravity(Gravity.CENTER);
-                int h = Math.round(getResources().getDisplayMetrics().heightPixels * 0.88f);
+                int h = Math.round(getResources().getDisplayMetrics().heightPixels * 0.92f);
                 w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, h);
             }
         } else {
@@ -108,7 +108,7 @@ public class ServerDialogActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
-        int p = dp(22);
+        int p = dp(16);
         root.setPadding(p, p, p, p);
         return root;
     }
@@ -127,7 +127,7 @@ public class ServerDialogActivity extends Activity {
         root.addView(title());
 
         TextView msg = new TextView(this);
-        msg.setText("正在从 OCS 公网获取服务器地址，并探测内网/公网…");
+        msg.setText("正在从 OCS 公网获取服务器地址，并逐台探测（201 禁测，零 HTTP）…");
         msg.setTextSize(16);
         msg.setTextColor(MUTED);
         msg.setPadding(0, dp(12), 0, dp(18));
@@ -162,7 +162,7 @@ public class ServerDialogActivity extends Activity {
         root.addView(title());
 
         TextView sub = new TextView(this);
-        sub.setText("来源：ocs.dimond.top/api/net + /api/servers · 内网可达优先");
+        sub.setText("固定顺序 oas/obs/ocs/ods/201/202 · 来源：ocs.dimond.top/api/net + /api/servers");
         sub.setTextSize(13);
         sub.setTextColor(MUTED);
         sub.setPadding(0, dp(4), 0, dp(8));
@@ -176,12 +176,13 @@ public class ServerDialogActivity extends Activity {
             status.setText("获取失败：连不上 OCS registry，请检查电视网络后重试");
             status.setTextColor(BAD);
         } else if (snap.stale) {
-            status.setText("registry 本轮获取失败，显示上次缓存（探测 " + snap.servers.size()
-                    + " 台，可用 " + snap.reachableCount() + " 台）");
+            status.setText("registry 本轮失败，显示上次完整列表（共 " + snap.servers.size()
+                    + " 台，可达 " + snap.reachableCount() + " 台）");
             status.setTextColor(0xFFFFC46B);
         } else {
-            status.setText("已探测 " + snap.servers.size() + " 台，可用 "
-                    + snap.reachableCount() + " 台 · LAN 不通自动用公网");
+            status.setText("已载入 " + snap.servers.size() + " 台 · 实际探测 "
+                    + snap.probedCount() + " 台 · 可达 " + snap.reachableCount()
+                    + " 台 · 201 仅注册不探测");
         }
         root.addView(status);
 
@@ -191,15 +192,15 @@ public class ServerDialogActivity extends Activity {
             for (ServerRegistry.Endpoint e : snap.servers) {
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setPadding(0, dp(4), 0, dp(4));
+                row.setPadding(0, dp(2), 0, dp(2));
 
-                View pub = cell(e.name, "公网", e.pub, e.pubOk, false);
-                View lan = cell(e.name, "内网", e.lan, e.lanOk, true);
+                View pub = cell(e.name, "公网", e.pub, e.pubOk, !e.probe, false);
+                View lan = cell(e.name, "内网", e.lan, e.lanOk, !e.probe, true);
                 row.addView(pub, weight());
                 row.addView(lan, weight());
                 root.addView(row);
 
-                if (firstFocus == null) {
+                if (firstFocus == null && e.selectable()) {
                     if (e.pubOk && !e.pub.isEmpty()) firstFocus = pub;
                     else if (e.lanOk && !e.lan.isEmpty()) firstFocus = lan;
                 }
@@ -210,7 +211,7 @@ public class ServerDialogActivity extends Activity {
 
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
-        btns.setPadding(0, dp(16), 0, 0);
+        btns.setPadding(0, dp(10), 0, 0);
 
         Button manual = new Button(this);
         manual.setText("手动输入…");
@@ -262,54 +263,60 @@ public class ServerDialogActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
     }
 
-    /** 一格里三行：实例·类型、地址/不可达、当前标记；实色卡片保证对比度。 */
+    /** 一格里三行：实例·类型、真实地址、状态；不可达/未探测都保留地址和卡片。 */
     private View cell(String name, String kind, final String url,
-                      boolean ok, boolean alignRight) {
+                      boolean ok, boolean unprobed, boolean alignRight) {
         final boolean empty = url == null || url.isEmpty();
-        final boolean current = ok && sameUrl(url, baseUrl());
+        final boolean current = ok && !unprobed && sameUrl(url, baseUrl());
+        final int WARN = 0xFFFFC46B;
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         int p = dp(14);
-        box.setPadding(p, p, p, p);
-        box.setBackgroundColor(ok ? CARD : CARD_EMPTY);
+        box.setPadding(p, p - dp(2), p, p - dp(2));
+        box.setBackgroundColor(ok && !unprobed ? CARD : CARD_EMPTY);
 
         TextView tag = new TextView(this);
         String label = name.toUpperCase(java.util.Locale.US) + " · " + kind;
         if (current) label += " · 当前";
         tag.setText(label);
         tag.setTextSize(13);
-        tag.setTextColor(empty ? MUTED : (!ok ? BAD : ("内网".equals(kind) ? LAN : PUBLIC)));
+        int tagColor;
+        if (empty) tagColor = MUTED;
+        else if (unprobed) tagColor = WARN;
+        else if (!ok) tagColor = BAD;
+        else tagColor = "内网".equals(kind) ? LAN : PUBLIC;
+        tag.setTextColor(tagColor);
         if (alignRight) tag.setGravity(Gravity.END);
 
         TextView tv = new TextView(this);
-        if (empty) {
-            tv.setText("—");
-        } else if (!ok) {
-            tv.setText("不可达");
-        } else {
-            tv.setText(url);
-        }
+        tv.setText(empty ? "—" : url);
         tv.setTextSize(16);
-        tv.setTextColor(empty ? MUTED : (!ok ? BAD : (current ? CURRENT : TEXT)));
+        int textColor;
+        if (empty) textColor = MUTED;
+        else if (unprobed) textColor = TEXT;
+        else if (!ok) textColor = BAD;
+        else textColor = current ? CURRENT : TEXT;
+        tv.setTextColor(textColor);
         tv.setSingleLine(true);
         tv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         if (alignRight) tv.setGravity(Gravity.END);
 
         TextView hint = new TextView(this);
-        if (current) hint.setText("已选择");
-        else if (empty) hint.setText("registry 未提供");
-        else if (!ok) hint.setText("探测失败");
-        else hint.setText("按 OK 使用");
+        if (empty) hint.setText("registry 未提供");
+        else if (unprobed) hint.setText("未探测（201 禁测）");
+        else if (current) hint.setText("已选择");
+        else if (!ok) hint.setText("不可达 · 保留");
+        else hint.setText("可达 · 按 OK 使用");
         hint.setTextSize(11);
-        hint.setTextColor(!empty && !ok ? BAD : MUTED);
+        hint.setTextColor(empty ? MUTED : (unprobed ? WARN : (!ok ? BAD : MUTED)));
         if (alignRight) hint.setGravity(Gravity.END);
 
         box.addView(tag);
         box.addView(tv);
         box.addView(hint);
 
-        if (!empty && ok) {
+        if (!empty && ok && !unprobed) {
             box.setFocusable(true);
             box.setFocusableInTouchMode(true);
             box.setOnFocusChangeListener(new View.OnFocusChangeListener() {
