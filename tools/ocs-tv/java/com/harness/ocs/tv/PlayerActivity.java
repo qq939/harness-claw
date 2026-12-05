@@ -380,34 +380,49 @@ public class PlayerActivity extends Activity {
         return s != null && s.endsWith("/") ? s.substring(0, s.length() - 1) : s;
     }
 
-    /** 通知 OCS「投屏指令已经真的播起来了」，网页看到回执才显示「已投屏」。 */    private void ackCast(final String baseUrl, final long castSeq) {
+    /** 通知 OCS「投屏指令已经真的播起来了」，网页看到回执才显示「已投屏」。
+     *  先回 source_base（202/201 本机状态），失败再回退公网 OCS：
+     *  201 没有公网、TV 也不一定路由到 0 段，只发 source_base 会一直“等待电视”。 */
+    private void ackCast(final String baseUrl, final long castSeq) {
         if (baseUrl == null || baseUrl.isEmpty() || castSeq <= 0) {
             return;
         }
-        final String endpoint = baseUrl + "/api/cast/ack";
+        final String primary = trimSlash(baseUrl) + "/api/cast/ack";
+        final String fallback = trimSlash(Announcer.PUBLIC_OCS_BASE) + "/api/cast/ack";
         final String body = "{\"seq\":" + castSeq + "}";
+        TvHttpServer.sendAck(castSeq);
         new Thread(new Runnable() {
             @Override
             public void run() {
-                java.net.HttpURLConnection conn = null;
-                try {
-                    conn = (java.net.HttpURLConnection) new java.net.URL(endpoint).openConnection();
-                    conn.setRequestMethod("POST");
-                    conn.setConnectTimeout(3000);
-                    conn.setReadTimeout(3000);
-                    conn.setDoOutput(true);
-                    conn.setRequestProperty("Content-Type", "application/json");
-                    conn.getOutputStream().write(body.getBytes("UTF-8"));
-                    conn.getResponseCode();
-                } catch (Exception ignored) {
-                    // 回执失败不影响播放
-                } finally {
-                    if (conn != null) {
-                        conn.disconnect();
-                    }
+                if (postAck(primary, body)) {
+                    return;
+                }
+                if (!primary.equals(fallback)) {
+                    postAck(fallback, body);
                 }
             }
         }).start();
+    }
+
+    private boolean postAck(final String endpoint, final String body) {
+        java.net.HttpURLConnection conn = null;
+        try {
+            conn = (java.net.HttpURLConnection) new java.net.URL(endpoint).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(3000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.getOutputStream().write(body.getBytes("UTF-8"));
+            int code = conn.getResponseCode();
+            return code >= 200 && code < 300;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
     }
 
     /** 非 IP/localhost 的 http 地址升级成 https（这些站点都会 301 到 https）；

@@ -16,8 +16,10 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
+import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * ç”µè§†ä¾§çš„æŽ¥æ”¶ç«¯ï¼šåœ¨å±€åŸŸç½‘å›ºå®šç«¯å£ä¸Šç­‰ç€ï¼ŒOCS æœåŠ¡å™¨æŠŠæ’­æ”¾æŒ‡ä»¤ç›´æŽ¥ POST è¿‡æ¥ã€‚
@@ -33,7 +35,7 @@ import java.util.Map;
 final class TvHttpServer {
 
     static final int PORT = 18099;
-    static final String VER = "1.21";
+    static final String VER = "1.22";
     private static final String TAG = "ocs-tv";
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -45,6 +47,8 @@ final class TvHttpServer {
     private static long lastPlaySeq;
     /** 服务端启动 epoch；服务端重启 seq 归零时，新 epoch 必须重置 seq 闸门。 */
     private static String lastPlayEpoch = "";
+    /** 服务端反向 WS 连进来后，TV 用这条连接回 ack；cast 仍复用同一套 seq/epoch 闸门。 */
+    private static final AtomicReference<OutputStream> reverseWsOut = new AtomicReference<>();
 
     private TvHttpServer() {
     }
@@ -158,14 +162,20 @@ final class TvHttpServer {
                 return;
             }
             int contentLength = 0;
+            Map<String, String> headers = new HashMap<>();
             String line;
             while ((line = readLine(in)) != null && !line.isEmpty()) {
                 int colon = line.indexOf(':');
-                if (colon > 0 && "content-length".equalsIgnoreCase(line.substring(0, colon).trim())) {
-                    try {
-                        contentLength = Integer.parseInt(line.substring(colon + 1).trim());
-                    } catch (NumberFormatException ignored) {
-                        contentLength = 0;
+                if (colon > 0) {
+                    String hk = line.substring(0, colon).trim().toLowerCase();
+                    String hv = line.substring(colon + 1).trim();
+                    headers.put(hk, hv);
+                    if ("content-length".equals(hk)) {
+                        try {
+                            contentLength = Integer.parseInt(hv);
+                        } catch (NumberFormatException ignored) {
+                            contentLength = 0;
+                        }
                     }
                 }
             }
@@ -192,6 +202,13 @@ final class TvHttpServer {
                 query = target.substring(q + 1);
             }
             Map<String, String> params = parseQuery(query);
+
+            // 服务端反向 WebSocket：服务端主动连 TV:18099/ws。
+            // 这是 TV 主动连 OCS 失败时的第二条控制通道；HTTP /play 仍保留，不互相替代。
+            if ("/ws".equals(path) && "websocket".equalsIgnoreCase(headers.get("upgrade"))) {
+                handleReverseWebSocket(sock, in, headers);
+                return;
+            }
 
             if ("/registry".equals(path)) {
                 // 只读 TV 内存里的最近一次 registry 解析/探测结果；不发任何新请求。
@@ -297,6 +314,166 @@ final class TvHttpServer {
                 }
             }
         });
+    }
+
+    /** TV 播放器真正起播后调用：反向 WS 在线就回 ack，服务端不必依赖 HTTP 回执。 */
+    static void sendAck(long seq) {
+        OutputStream out = reverseWsOut.get();
+        if (out == null || seq <= 0) {
+            return;
+        }
+        try {
+            sendFrame(out, 0x1, ("{\"type\":\"ack\",\"seq\":" + seq + "}").getBytes("UTF-8"));
+            Log.i(TAG, "反向 WS ack seq=" + seq);
+        } catch (Exception e) {
+            Log.w(TAG, "反向 WS ack 失败: " + e);
+        }
+    }
+
+    private static void handleReverseWebSocket(Socket sock, InputStream in, Map<String, String> headers) throws Exception {
+        // HTTP 请求层设置了 4 秒读超时；升级成 WS 后必须取消，否则空闲 4 秒就断开，
+        // 播放器 prepare 稍慢时 ack 还没回来连接就没了。
+        sock.setSoTimeout(0);
+        String key = headers.get("sec-websocket-key");
+        if (key == null || key.isEmpty()) {
+            respond(sock, 400, "{\"ok\":false,\"error\":\"no websocket key\"}");
+            return;
+        }
+        String accept = android.util.Base64.encodeToString(
+                MessageDigest.getInstance("SHA-1").digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes("UTF-8")),
+                android.util.Base64.NO_WRAP);
+        OutputStream out = sock.getOutputStream();
+        out.write(("HTTP/1.1 101 Switching Protocols\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n").getBytes("UTF-8"));
+        out.flush();
+        reverseWsOut.set(out);
+        Log.i(TAG, "服务端反向 WS 已连接");
+        try {
+            while (running && !sock.isClosed()) {
+                WsFrame f = readFrame(in);
+                if (f == null || f.opcode == 0x8) {
+                    break;
+                }
+                if (f.opcode == 0x9) {
+                    sendFrame(out, 0xA, f.payload);
+                    continue;
+                }
+                if (f.opcode == 0x1) {
+                    handleReverseWsText(new String(f.payload, "UTF-8"));
+                }
+            }
+        } finally {
+            reverseWsOut.compareAndSet(out, null);
+            Log.i(TAG, "服务端反向 WS 断开");
+        }
+    }
+
+    private static void handleReverseWsText(String text) {
+        try {
+            org.json.JSONObject o = new org.json.JSONObject(text);
+            String type = o.optString("type", "");
+            long seq = o.optLong("seq", 0);
+            String file = o.isNull("file") ? "" : o.optString("file", "");
+            String sourceBase = o.isNull("source_base") ? "" : o.optString("source_base", "");
+            String epoch = o.isNull("epoch") ? "" : o.optString("epoch", "");
+            double pos = o.optDouble("pos", -1);
+            boolean paused = o.optBoolean("paused", false);
+            float rate = (float) o.optDouble("rate", 0);
+            if ("cast".equals(type)) {
+                CastPoller.applyCast(file, seq, pos, paused, rate, sourceBase, epoch);
+                // 反向 WS 通道先回执“指令已收到”，播放器真正起播后 PlayerActivity
+                // 还会再回执一次；这样服务端不会在反向通道上一直等待。
+                sendAck(seq);
+            } else if ("ctl".equals(type)) {
+                PlayerActivity.remote(pos, paused, rate);
+            } else if ("stop".equals(type)) {
+                CastPoller.applyCast("", seq, pos, paused, rate, sourceBase, epoch);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "反向 WS 解析失败: " + text, e);
+        }
+    }
+
+    private static final class WsFrame {
+        final int opcode;
+        final byte[] payload;
+
+        WsFrame(int opcode, byte[] payload) {
+            this.opcode = opcode;
+            this.payload = payload;
+        }
+    }
+
+    private static WsFrame readFrame(InputStream in) throws Exception {
+        int b0 = in.read();
+        if (b0 < 0) {
+            return null;
+        }
+        int b1 = in.read();
+        if (b1 < 0) {
+            return null;
+        }
+        int opcode = b0 & 0x0F;
+        boolean masked = (b1 & 0x80) != 0;
+        long len = b1 & 0x7F;
+        if (len == 126) {
+            len = (in.read() << 8) | in.read();
+        } else if (len == 127) {
+            len = 0;
+            for (int i = 0; i < 8; i++) {
+                len = (len << 8) | (in.read() & 0xFF);
+            }
+        }
+        if (len < 0 || len > 1024 * 1024) {
+            return null;
+        }
+        byte[] mask = null;
+        if (masked) {
+            mask = new byte[4];
+            readFully(in, mask);
+        }
+        byte[] payload = new byte[(int) len];
+        readFully(in, payload);
+        if (masked) {
+            for (int i = 0; i < payload.length; i++) {
+                payload[i] ^= mask[i % 4];
+            }
+        }
+        return new WsFrame(opcode, payload);
+    }
+
+    private static void readFully(InputStream in, byte[] buf) throws Exception {
+        int off = 0;
+        while (off < buf.length) {
+            int n = in.read(buf, off, buf.length - off);
+            if (n < 0) {
+                throw new java.io.EOFException();
+            }
+            off += n;
+        }
+    }
+
+    private static void sendFrame(OutputStream out, int opcode, byte[] payload) throws Exception {
+        synchronized (out) {
+            out.write(0x80 | opcode);
+            int len = payload.length;
+            if (len < 126) {
+                out.write(len);
+            } else if (len < 65536) {
+                out.write(126);
+                out.write((len >> 8) & 0xFF);
+                out.write(len & 0xFF);
+            } else {
+                out.write(127);
+                for (int i = 7; i >= 0; i--) {
+                    out.write((int) ((long) len >> (8 * i)) & 0xFF);
+                }
+            }
+            out.write(payload);
+            out.flush();
+        }
     }
 
     private static void respond(Socket sock, int code, String body) {
