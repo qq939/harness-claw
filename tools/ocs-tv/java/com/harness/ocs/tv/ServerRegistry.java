@@ -102,7 +102,7 @@ final class ServerRegistry {
         }
 
         String status() {
-            if (!probe) return "未探测（201 禁测）";
+            if (!probe) return "手动可选";
             if (lanOk && !lan.isEmpty()) return "内网";
             if (pubOk && !pub.isEmpty()) return "公网";
             return "不可达";

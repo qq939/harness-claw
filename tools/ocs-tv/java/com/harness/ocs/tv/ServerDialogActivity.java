@@ -127,7 +127,7 @@ public class ServerDialogActivity extends Activity {
         root.addView(title());
 
         TextView msg = new TextView(this);
-        msg.setText("正在从 OCS 公网获取服务器地址，并逐台探测（201 禁测，零 HTTP）…");
+        msg.setText("正在从 OCS 公网获取服务器地址，并逐台探测…");
         msg.setTextSize(16);
         msg.setTextColor(MUTED);
         msg.setPadding(0, dp(12), 0, dp(18));
@@ -182,7 +182,7 @@ public class ServerDialogActivity extends Activity {
         } else {
             status.setText("已载入 " + snap.servers.size() + " 台 · 实际探测 "
                     + snap.probedCount() + " 台 · 可达 " + snap.reachableCount()
-                    + " 台 · 201 仅注册不探测");
+                    + " 台 · 201 手动可选");
         }
         root.addView(status);
 
@@ -263,18 +263,19 @@ public class ServerDialogActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
     }
 
-    /** 一格里三行：实例·类型、真实地址、状态；不可达/未探测都保留地址和卡片。 */
+    /** 一格里三行：实例·类型、真实地址、状态；201 保留地址并可手动选择，不做自动探测。 */
     private View cell(String name, String kind, final String url,
                       boolean ok, boolean unprobed, boolean alignRight) {
         final boolean empty = url == null || url.isEmpty();
-        final boolean current = ok && !unprobed && sameUrl(url, baseUrl());
-        final int WARN = 0xFFFFC46B;
+        final boolean manual = unprobed && !empty;
+        final boolean enabled = !empty && (ok || manual);
+        final boolean current = !empty && sameUrl(url, baseUrl());
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         int p = dp(14);
         box.setPadding(p, p - dp(2), p, p - dp(2));
-        box.setBackgroundColor(ok && !unprobed ? CARD : CARD_EMPTY);
+        box.setBackgroundColor(enabled ? CARD : CARD_EMPTY);
 
         TextView tag = new TextView(this);
         String label = name.toUpperCase(java.util.Locale.US) + " · " + kind;
@@ -283,7 +284,7 @@ public class ServerDialogActivity extends Activity {
         tag.setTextSize(13);
         int tagColor;
         if (empty) tagColor = MUTED;
-        else if (unprobed) tagColor = WARN;
+        else if (manual) tagColor = PUBLIC;
         else if (!ok) tagColor = BAD;
         else tagColor = "内网".equals(kind) ? LAN : PUBLIC;
         tag.setTextColor(tagColor);
@@ -294,7 +295,7 @@ public class ServerDialogActivity extends Activity {
         tv.setTextSize(16);
         int textColor;
         if (empty) textColor = MUTED;
-        else if (unprobed) textColor = TEXT;
+        else if (manual) textColor = TEXT;
         else if (!ok) textColor = BAD;
         else textColor = current ? CURRENT : TEXT;
         tv.setTextColor(textColor);
@@ -304,19 +305,19 @@ public class ServerDialogActivity extends Activity {
 
         TextView hint = new TextView(this);
         if (empty) hint.setText("registry 未提供");
-        else if (unprobed) hint.setText("未探测（201 禁测）");
+        else if (manual) hint.setText(current ? "已选择" : "按 OK 使用（手动）");
         else if (current) hint.setText("已选择");
-        else if (!ok) hint.setText("不可达 · 保留");
+        else if (!ok) hint.setText("不可达");
         else hint.setText("可达 · 按 OK 使用");
         hint.setTextSize(11);
-        hint.setTextColor(empty ? MUTED : (unprobed ? WARN : (!ok ? BAD : MUTED)));
+        hint.setTextColor(empty ? MUTED : (manual ? MUTED : (!ok ? BAD : MUTED)));
         if (alignRight) hint.setGravity(Gravity.END);
 
         box.addView(tag);
         box.addView(tv);
         box.addView(hint);
 
-        if (!empty && ok && !unprobed) {
+        if (enabled) {
             box.setFocusable(true);
             box.setFocusableInTouchMode(true);
             box.setOnFocusChangeListener(new View.OnFocusChangeListener() {
