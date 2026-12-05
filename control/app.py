@@ -17,6 +17,7 @@ def _d(tag, msg):
 
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -66,27 +67,36 @@ AGENT_SPECS = {
     "ollama": {"image": "hermit-agent-ollama:latest", "config_subdir": "ollama"},
     "openclaw@2026.2.9": {"image": "hermit-agent-openclaw-2026.2.9:latest", "config_subdir": "openclaw"},
 }
-# R34：harness 与 hermit 必须使用同一套新建/重建参数模型（字段名/默认值/校验一致）。
-# 版本号改动时两边 control/app.py 必须同步；/api/container-param-schema 可直接对照。
-CONTAINER_PARAM_SCHEMA_VERSION = 1
+# 对外参数模型：只允许用户控制 CPU 核数与 CPU 上限。
+# 镜像、挂载、宿主端口由 control 内部固定/自动分配，不接受外部输入，也不在 schema/API 中暴露。
+CONTAINER_PARAM_SCHEMA_VERSION = 2
+DEFAULT_CPU_CORES = 1
 DEFAULT_CPU_PERCENT = 80
-HLS_TIMEOUT_SECONDS = 180
+# Docker CPU 周期（微秒）；仅用于说明 CpuQuota 等价换算，实际下发 NanoCpus。
+CPU_PERIOD_MICROS = 100000
 CONTAINER_PARAM_SCHEMA = {
     "version": CONTAINER_PARAM_SCHEMA_VERSION,
     "fields": [
         {"name": "name", "label": "名称", "type": "string", "required_on_create": True},
         {"name": "type", "label": "类型", "type": "select", "options": list(AGENT_SPECS)},
-        {"name": "image", "label": "镜像/分支", "type": "image", "default": ""},
-        {"name": "branch", "label": "代码分支", "type": "string", "default": ""},
-        {"name": "host_port", "label": "端口", "type": "int", "min": 19081, "max": 19999},
-        {"name": "mounts", "label": "挂载", "type": "mounts", "default": []},
-        {"name": "cpu_percent", "label": "CPU 限制(%)", "type": "int", "min": 0, "max": 100,
+        {"name": "cpu_cores", "label": "CPU 核数", "type": "int", "min": 1,
+         "default": DEFAULT_CPU_CORES},
+        {"name": "cpu_percent", "label": "CPU 上限(%)", "type": "int", "min": 0, "max": 100,
          "default": DEFAULT_CPU_PERCENT},
-        {"name": "env", "label": "环境变量", "type": "env", "default": {}},
-        {"name": "hls_enabled", "label": "HLS 全量", "type": "bool", "default": True},
     ],
-    "defaults": {"cpu_percent": DEFAULT_CPU_PERCENT, "hls_enabled": True,
-                 "hls_timeout_seconds": HLS_TIMEOUT_SECONDS},
+    "defaults": {"cpu_cores": DEFAULT_CPU_CORES, "cpu_percent": DEFAULT_CPU_PERCENT},
+    # 两个字段共同折算成一个硬上限，只下发 NanoCpus：
+    #   有效核数 = cpu_cores * cpu_percent / 100（cpu_percent=0 表示不限制）
+    #   NanoCpus = 有效核数 * 1e9
+    # 不设置 CpuQuota/CpuPeriod，避免 Docker 的 "Nano CPUs and CPU Quota" 冲突；
+    # 等价 CpuQuota = 有效核数 * CPU_PERIOD_MICROS，仅供核对。
+    "cpu_mapping": {
+        "rule": "effective_cores = cpu_cores * cpu_percent / 100; 0% = unlimited",
+        "docker_field": "NanoCpus",
+        "nano_cpus": "effective_cores * 1000000000",
+        "cpu_period_micros": CPU_PERIOD_MICROS,
+        "equivalent_cpu_quota": "effective_cores * cpu_period_micros",
+    },
 }
 # Used in API handlers (line 259, 300, 310) as default line count shown in each card.
 DEFAULT_TAIL_LINES = 200
@@ -1116,124 +1126,69 @@ def create_app(docker_client=None):
         base = base.strip("-")
         return base or "agent"
 
-    def _parse_cpu_percent(raw):
-        """R34：CPU 限制统一用百分比（80 = NanoCpus 0.8 core；0 = 不限制）。"""
+    def _parse_cpu_cores(raw):
+        """CPU 核数：正整数，默认 1。"""
         if raw is None or raw == "":
-            return DEFAULT_CPU_PERCENT
+            return DEFAULT_CPU_CORES
+        if isinstance(raw, bool):
+            raise ValueError("CPU 核数必须是正整数")
         try:
             value = float(raw)
         except (TypeError, ValueError):
-            raise ValueError("CPU 限制必须是数字（百分比 0-100）")
-        if value < 0 or value > 100:
-            raise ValueError("CPU 限制必须在 0-100 之间（0=不限制）")
-        return int(round(value))
+            raise ValueError("CPU 核数必须是正整数")
+        if not math.isfinite(value) or value != int(value) or value <= 0:
+            raise ValueError("CPU 核数必须是正整数")
+        return int(value)
 
-    def _parse_env(raw):
-        """接受 {K:V} 或每行 KEY=VALUE；拒绝非法 key。"""
-        env = {}
+    def _parse_cpu_percent(raw):
+        """CPU 上限：整数百分比 0-100，默认 80；0 = 不限制。"""
         if raw is None or raw == "":
-            return env
-        if isinstance(raw, dict):
-            items = raw.items()
-        elif isinstance(raw, str):
-            items = []
-            for line in raw.replace("\r\n", "\n").split("\n"):
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if "=" not in line:
-                    raise ValueError(f"环境变量格式错误（缺 =）：{line}")
-                items.append(line.split("=", 1))
-        else:
-            raise ValueError("环境变量必须是对象或 KEY=VALUE 文本")
-        for key, value in items:
-            key = str(key).strip()
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", key):
-                raise ValueError(f"非法环境变量名：{key}")
-            value = str(value)
-            if len(value) > 8192:
-                raise ValueError(f"环境变量 {key} 过长（>8192）")
-            env[key] = value
-        return env
-
-    def _parse_mounts(raw):
-        """接受 mounts 列表或每行 host:container[:ro|rw]；拒绝覆盖卡片固定挂载点。"""
-        reserved = {
-            "/agent-config", "/config", "/home/agent/.claude/projects",
-            "/home/agent/.claude/workspace/config-rules",
-            "/home/agent/.claude/workspace/project",
-            "/home/agent/.openclaw/workspace/project",
-        }
-        lines = []
-        if raw is None or raw == "":
-            return []
-        if isinstance(raw, str):
-            lines = [x.strip() for x in raw.replace("\r\n", "\n").split("\n") if x.strip()]
-        elif isinstance(raw, list):
-            lines = raw
-        else:
-            raise ValueError("挂载必须是列表或每行一条文本")
-        mounts = []
-        for item in lines:
-            if isinstance(item, dict):
-                source = str(item.get("source") or "").strip()
-                target = str(item.get("target") or "").strip()
-                mode = str(item.get("mode") or "rw").strip()
-            else:
-                text = str(item).strip()
-                m = re.fullmatch(r"(.+):(/[^:]+)(?::(ro|rw))?", text)
-                if not m:
-                    raise ValueError(f"挂载格式错误（host:container[:ro|rw]）：{text}")
-                source, target, mode = m.group(1).strip(), m.group(2).strip(), (m.group(3) or "rw")
-            if not source or not (re.match(r"^[A-Za-z]:[\\/]", source) or source.startswith("/")):
-                raise ValueError(f"挂载源必须是绝对路径：{source}")
-            if not target.startswith("/") or ".." in target.split("/"):
-                raise ValueError(f"挂载目标必须是容器内绝对路径：{target}")
-            if target.rstrip("/") in reserved:
-                raise ValueError(f"挂载目标 {target} 是卡片保留路径，不能覆盖")
-            if mode not in ("ro", "rw"):
-                raise ValueError(f"挂载模式只能是 ro/rw：{mode}")
-            mounts.append({"source": source, "target": target, "mode": mode})
-        return mounts
+            return DEFAULT_CPU_PERCENT
+        if isinstance(raw, bool):
+            raise ValueError("CPU 上限必须是 0-100 的整数")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise ValueError("CPU 上限必须是 0-100 的整数")
+        if not math.isfinite(value) or value != int(value) or value < 0 or value > 100:
+            raise ValueError("CPU 上限必须是 0-100 的整数（0=不限制）")
+        return int(value)
 
     def _normalize_container_params(body, agent_type=None, name=None, existing=None):
-        """R34 统一参数模型：新建/重建共用同一份解析与校验。"""
+        """新建/重建共用：只解析用户可控的 CPU 参数。
+
+        镜像、挂载、宿主端口不从这里读取：创建时由 AGENT_SPECS / _build_runtime_volumes /
+        find_next_port 固定或自动分配；重建时沿用原容器，不受请求体影响。
+        """
         body = body or {}
         existing = existing or {}
         atype = (body.get("type") or body.get("agent_type") or agent_type or existing.get("type") or "").strip()
         if atype not in AGENT_SPECS:
             raise ValueError("Unsupported agent type")
-        spec = AGENT_SPECS[atype]
         raw_name = body.get("name", name if name is not None else existing.get("name", ""))
         base_name = _safe_name_part(raw_name)
-        image = str(body.get("image") or existing.get("image") or spec["image"]).strip()
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:@+-]{0,199}", image):
-            raise ValueError("镜像名非法（只允许字母数字 . _ / : @ + -）")
-        branch = str(body.get("branch") or existing.get("branch") or "").strip()
-        if branch and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", branch):
-            raise ValueError("分支名非法（只允许字母数字 . _ / -）")
-        raw_port = body.get("host_port", existing.get("host_port"))
-        if raw_port in (None, ""):
-            host_port = None
-        else:
-            try:
-                host_port = int(raw_port)
-            except (TypeError, ValueError):
-                raise ValueError("端口必须是整数")
-            if host_port < START_HOST_PORT or host_port > END_HOST_PORT:
-                raise ValueError(f"端口必须在 {START_HOST_PORT}-{END_HOST_PORT}")
+        cores_raw = body["cpu_cores"] if body.get("cpu_cores") not in (None, "") else existing.get("cpu_cores")
+        percent_raw = body["cpu_percent"] if body.get("cpu_percent") not in (None, "") else existing.get("cpu_percent")
         return {
             "schema_version": CONTAINER_PARAM_SCHEMA_VERSION,
             "name": base_name,
             "type": atype,
-            "image": image,
-            "branch": branch,
-            "host_port": host_port,
-            "mounts": _parse_mounts(body.get("mounts", existing.get("mounts"))),
-            "cpu_percent": _parse_cpu_percent(body.get("cpu_percent", existing.get("cpu_percent"))),
-            "env": _parse_env(body.get("env", existing.get("env"))),
-            "hls_enabled": bool(body.get("hls_enabled", existing.get("hls_enabled", True))),
+            "cpu_cores": _parse_cpu_cores(cores_raw),
+            "cpu_percent": _parse_cpu_percent(percent_raw),
         }
+
+    def _cpu_run_kwargs(cpu_cores, cpu_percent):
+        """把「核数 × 上限」折算成唯一的 Docker 硬上限。
+
+        规则：effective_cores = cpu_cores * cpu_percent / 100；0% = 不限制。
+        只下发 NanoCpus（effective_cores * 1e9），不设置 CpuQuota/CpuPeriod，
+        否则 Docker 会报 "Conflicting options: Nano CPUs and CPU Quota"。
+        若需用 CpuQuota 核对：cpu_period=100000、cpu_quota=effective_cores*100000。
+        """
+        if cpu_percent <= 0:
+            return {}
+        nano_cpus = int(round(cpu_cores * cpu_percent / 100.0 * 1_000_000_000))
+        return {"nano_cpus": nano_cpus} if nano_cpus > 0 else {}
 
     def _container_params_path(container_name):
         return os.path.join(app.config["WORKSPACES_ROOT"], container_name, "config", "container.json")
@@ -1258,28 +1213,13 @@ def create_app(docker_client=None):
             pass
         os.replace(tmp, path)
 
-    def _sync_hls_state(container_name, hls_enabled):
-        """R34：HLS 开关落到卡片 logs/hls_cron.json（OCS/ODS/obs 读同一状态文件）。"""
-        path = os.path.join(app.config["LOGS_ROOT"], container_name, "hls_cron.json")
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump({"enabled": bool(hls_enabled), "updated_at": now_iso()}, f)
-        except Exception as e:
-            _d("params", f"hls state write failed {path}: {e}")
-
-    def _extra_volumes(params):
-        volumes = {}
-        for m in params.get("mounts") or []:
-            volumes[m["source"]] = {"bind": m["target"], "mode": m.get("mode", "rw")}
-        return volumes
-
-    def _build_runtime_volumes(container_name, params, spec):
+    def _build_runtime_volumes(container_name, spec, agent_type):
+        """卡片固定挂载；调用方不能传入/覆盖。"""
         host_config_root = app.config["HOST_CONFIG_ROOT"]
         host_workspaces_root = app.config["HOST_WORKSPACES_ROOT"]
         host_logs_root = app.config.get("HOST_LOGS_ROOT") or os.path.join(os.path.dirname(host_workspaces_root), "logs")
         host_tools_root = app.config["HOST_TOOLS_ROOT"]
-        if params["type"] in ("claude", "ollama"):
+        if agent_type in ("claude", "ollama"):
             log_bind = "/home/agent/.claude/workspace/project/logs"
         else:
             log_bind = "/home/agent/.openclaw/workspace/project/logs"
@@ -1289,15 +1229,15 @@ def create_app(docker_client=None):
             f"{host_workspaces_root}/{container_name}/sessions": {"bind": "/home/agent/.claude/projects", "mode": "rw"},
             f"{host_logs_root}/{container_name}": {"bind": log_bind, "mode": "rw"},
             f"{host_config_root}/rules": {"bind": "/home/agent/.claude/workspace/config-rules", "mode": "ro"},
-            f"{host_tools_root}": {"bind": project_path_for_agent_type(params["type"]) + "/tools", "mode": "ro"},
+            f"{host_tools_root}": {"bind": project_path_for_agent_type(agent_type) + "/tools", "mode": "ro"},
             **_registry_volume(),
-            **_extra_volumes(params),
         }
 
-    def _build_runtime_env(container_name, params, spec):
+    def _build_runtime_env(container_name, spec, agent_type):
+        """卡片固定环境变量；只从控制面配置注入，不接受用户 env。"""
         env_vars = {"TZ": "Asia/Shanghai"}
         config_root = app.config["CONFIG_ROOT"]
-        if params["type"] in ("claude", "ollama"):
+        if agent_type in ("claude", "ollama"):
             settings_path = os.path.join(config_root, spec["config_subdir"], "settings.json")
             if os.path.exists(settings_path):
                 try:
@@ -1320,7 +1260,7 @@ def create_app(docker_client=None):
                             break
                 except Exception:
                     pass
-        elif params["type"] == "openclaw@2026.2.9":
+        elif agent_type == "openclaw@2026.2.9":
             openclaw_path = os.path.join(config_root, spec["config_subdir"], "openclaw.json")
             if os.path.exists(openclaw_path):
                 try:
@@ -1333,56 +1273,50 @@ def create_app(docker_client=None):
                     pass
             env_vars["OPENCLAW_GATEWAY_HOST"] = "172.30.0.10"
             env_vars["OPENCLAW_GATEWAY_PORT"] = "18790"
-        # 用户参数后覆盖默认注入，但运行身份/HLS 由控制面兜底
-        env_vars.update(params.get("env") or {})
-        if params.get("branch"):
-            env_vars["HERMIT_GIT_BRANCH"] = params["branch"]
-        env_vars["HLS_CRON_ENABLED"] = "1" if params.get("hls_enabled", True) else "0"
-        env_vars["HLS_TIMEOUT_SECONDS"] = str(HLS_TIMEOUT_SECONDS)
         env_vars["HOSTNAME"] = container_name
         env_vars.pop(THINKING_LEVEL_ENV, None)
         env_vars.pop("CLAUDE_CODE_EFFORT_LEVELS", None)
         return env_vars
 
-    def _read_hls_state(container_name):
-        try:
-            with open(os.path.join(app.config["LOGS_ROOT"], container_name, "hls_cron.json"), "r", encoding="utf-8-sig") as f:
-                data = json.load(f)
-            return bool(data.get("enabled"))
-        except Exception:
-            return None
-
     def _params_from_container(container):
-        """已有卡片：优先读 container.json；老卡片从 Docker 实际限制/env/labels/状态文件推导。"""
+        """已有卡片：只返回对外允许的 CPU 参数；老卡片从实际限制/labels 推导。"""
         name = container.name
         stored = _read_container_params(name)
         labels = ((container.attrs or {}).get("Config", {}) or {}).get("Labels", {}) or {}
-        env = {}
-        for item in ((container.attrs or {}).get("Config", {}) or {}).get("Env", []) or []:
-            if "=" in item:
-                k, v = item.split("=", 1)
-                if k in ("HLS_CRON_ENABLED", "HLS_TIMEOUT_SECONDS", "HERMIT_GIT_BRANCH"):
-                    env[k] = v
+        atype = labels.get("hermit.agent_type") or stored.get("type") or ""
         nano = int(((container.attrs or {}).get("HostConfig", {}) or {}).get("NanoCpus") or 0)
-        actual_cpu = int(round(nano / 10_000_000)) if nano else 0
+        try:
+            cores = int(float(labels.get("hermit.cpu_cores"))) if labels.get("hermit.cpu_cores") not in (None, "") else DEFAULT_CPU_CORES
+        except (TypeError, ValueError):
+            cores = DEFAULT_CPU_CORES
+        if cores <= 0:
+            cores = DEFAULT_CPU_CORES
         label_cpu = labels.get("hermit.cpu_percent")
-        hls_state = _read_hls_state(name)
-        if hls_state is None:
-            hls_state = str(env.get("HLS_CRON_ENABLED", labels.get("hermit.hls_enabled", "0"))).lower() not in ("0", "false", "no")
+        if label_cpu not in (None, ""):
+            try:
+                percent = int(float(label_cpu))
+            except (TypeError, ValueError):
+                percent = DEFAULT_CPU_PERCENT
+        elif nano:
+            # 老卡片只有 NanoCpus：按 1 核基准反推上限（NanoCpus / 1e7 = 核数 × 百分比）。
+            percent = int(round(nano / 10_000_000.0 / cores))
+        else:
+            percent = DEFAULT_CPU_PERCENT
+        percent = max(0, min(100, percent))
         params = {
             "schema_version": CONTAINER_PARAM_SCHEMA_VERSION,
             "name": derive_agent_basename(name),
-            "type": labels.get("hermit.agent_type", ""),
-            "image": labels.get("hermit.image") or AGENT_SPECS.get(labels.get("hermit.agent_type", ""), {}).get("image", ""),
-            "branch": labels.get("hermit.branch") or env.get("HERMIT_GIT_BRANCH", ""),
-            "host_port": container_host_port(container),
-            "mounts": [],
-            # 老卡片没有 label 时优先沿用实际 NanoCpus；完全没有限制则按新默认 80% 重建。
-            "cpu_percent": int(float(label_cpu)) if label_cpu not in (None, "") else (actual_cpu or DEFAULT_CPU_PERCENT),
-            "env": {k: v for k, v in env.items() if k not in ("HLS_CRON_ENABLED", "HLS_TIMEOUT_SECONDS")},
-            "hls_enabled": hls_state,
+            "type": atype,
+            "cpu_cores": cores,
+            "cpu_percent": percent,
         }
-        params.update({k: v for k, v in stored.items() if v not in (None, "")})
+        # container.json 可能由旧版本写入过隐藏字段，这里只回填两个 CPU 值。
+        for key in ("cpu_cores", "cpu_percent"):
+            if stored.get(key) not in (None, ""):
+                try:
+                    params[key] = _parse_cpu_cores(stored[key]) if key == "cpu_cores" else _parse_cpu_percent(stored[key])
+                except ValueError:
+                    pass
         return params
 
 
@@ -1502,38 +1436,29 @@ def create_app(docker_client=None):
             raise ValueError("容器名称不能为空")
         params = _normalize_container_params(body or {}, agent_type=agent_type, name=custom_name)
         spec = AGENT_SPECS[params["type"]]
-        host_port = params["host_port"]
-        if host_port is None:
-            host_port = find_next_port()
-        else:
-            for c in display_containers():
-                if container_host_port(c) == host_port:
-                    raise ValueError(f"宿主端口 {host_port} 已被 {c.name} 占用")
+        # 宿主端口由 control 从固定区间自动分配，请求体里的端口一律忽略。
+        host_port = find_next_port()
         normalized_name = params["name"]
         container_name = f"{host_port}-{normalized_name}"
-        params["host_port"] = host_port
-        params["name"] = normalized_name
-        _d("create", f"container={container_name} host_port={host_port} cpu={params['cpu_percent']}%")
+        _d("create", f"container={container_name} host_port={host_port} cpu={params['cpu_cores']}x{params['cpu_percent']}%")
         labels = {
             MANAGED_LABEL_KEY: MANAGED_LABEL_VALUE,
             "hermit.agent_type": params["type"],
             "hermit.host_port": str(host_port),
             "hermit.service_port": str(SERVICE_PORT),
             "hermit.params_version": str(CONTAINER_PARAM_SCHEMA_VERSION),
+            "hermit.cpu_cores": str(params["cpu_cores"]),
             "hermit.cpu_percent": str(params["cpu_percent"]),
-            "hermit.image": params["image"],
-            "hermit.branch": params["branch"],
-            "hermit.hls_enabled": "1" if params["hls_enabled"] else "0",
         }
         # 注意：control 自己跑在容器里，创建目录/改权限必须用**容器内路径**（/workspaces、/logs）；
         # host_* 只是传给 Docker 当 bind source 的宿主机路径。目录必须是 777。
         _prepare_workspace_dirs(container_name)
         ensure_agent_profile(container_name, host_port, params["type"])
-        volumes = _build_runtime_volumes(container_name, params, spec)
+        volumes = _build_runtime_volumes(container_name, spec, params["type"])
         log_config = LogConfig(type=LogConfig.types.JSON, config={"max-size": "500m", "max-file": "2"})
-        env_vars = _build_runtime_env(container_name, params, spec)
+        env_vars = _build_runtime_env(container_name, spec, params["type"])
 
-        # 读取额外的端口映射
+        # 读取 control 内部维护的额外端口映射（不是创建入参）
         port_map = {f"{SERVICE_PORT}/tcp": host_port}
         for p in _read_port_config(container_name):
             parts = str(p).split(":")
@@ -1541,7 +1466,7 @@ def create_app(docker_client=None):
                 port_map[f"{parts[0]}/tcp"] = int(parts[1])
 
         container = docker_client_or_default().containers.run(
-            params["image"],
+            spec["image"],
             name=container_name,
             detach=True,
             tty=True,
@@ -1556,21 +1481,19 @@ def create_app(docker_client=None):
             network="hermit-claw_openclaw-network",
             extra_hosts=["host.docker.internal:host-gateway"],
             shm_size="8g",
-            # R33/R34：CPU 百分比 -> NanoCpus（80% = 0.8 core = 800000000）
-            nano_cpus=int(params["cpu_percent"]) * 10_000_000,
+            **_cpu_run_kwargs(params["cpu_cores"], params["cpu_percent"]),
             device_requests=[docker.types.DeviceRequest(count=-1, capabilities=[["gpu"]])],
         )
         _write_container_params(container_name, params)
-        _sync_hls_state(container_name, params["hls_enabled"])
-        _d("create", f"container.run() done, id={container.id} cpu={params['cpu_percent']}%")
+        _d("create", f"container.run() done, id={container.id} cpu={params['cpu_cores']}x{params['cpu_percent']}%")
 
         result = {
             "container_name": container.name,
             "agent_type": params["type"],
             "host_port": host_port,
             "service_port": SERVICE_PORT,
+            "cpu_cores": params["cpu_cores"],
             "cpu_percent": params["cpu_percent"],
-            "hls_enabled": params["hls_enabled"],
             "params": params,
             "created_at": now_iso(),
         }
@@ -1578,44 +1501,29 @@ def create_app(docker_client=None):
         return result
 
     def recreate_agent(container_name, body=None):
-        """R34：用同一套参数模型重建；body 为空时沿用 container.json / 现有 env。"""
+        """重建沿用固定镜像/挂载/端口，只允许调整 CPU 核数与上限。"""
         container = docker_client_or_default().containers.get(container_name)
         existing = _params_from_container(container)
-        params = _normalize_container_params(body or {}, existing=existing)
+        # 重建时 type/name/镜像/端口都固定沿用原容器，只取两个 CPU 字段。
+        body = body or {}
+        cpu_body = {k: body[k] for k in ("cpu_cores", "cpu_percent") if k in body}
+        params = _normalize_container_params(cpu_body, existing=existing)
         if params["type"] not in AGENT_SPECS:
             raise ValueError("Unsupported agent type")
         spec = AGENT_SPECS[params["type"]]
-        old_host_port = container_host_port(container)
-        if old_host_port is None:
+        host_port = container_host_port(container)
+        if host_port is None:
             raise RuntimeError("Missing port binding")
-        host_port = params.get("host_port") or old_host_port
-        if host_port != old_host_port:
-            for c in display_containers():
-                if c.name != container_name and container_host_port(c) == host_port:
-                    raise ValueError(f"宿主端口 {host_port} 已被 {c.name} 占用")
-        params["host_port"] = host_port
-        params["name"] = params["name"]
-
-        # 可选代码分支：只在明确填写且与当前记录不同时切换；失败则保留旧容器不动。
-        if params.get("branch") and params["branch"] != existing.get("branch"):
-            project = project_path_for_agent_type(params["type"])
-            result = container.exec_run(
-                ["git", "-C", project, "checkout", params["branch"]],
-                user=AGENT_RUNTIME_USER,
-            )
-            output = (result.output or b"").decode("utf-8", "replace").strip()
-            if getattr(result, "exit_code", 1) != 0:
-                raise ValueError(f"git checkout {params['branch']} 失败：{output or 'unknown error'}")
 
         _prepare_workspace_dirs(container_name)
         ensure_agent_profile(container_name, host_port, params["type"])
-        volumes = _build_runtime_volumes(container_name, params, spec)
+        volumes = _build_runtime_volumes(container_name, spec, params["type"])
         log_config = LogConfig(type=LogConfig.types.JSON, config={"max-size": "500m", "max-file": "2"})
-        env_vars = _build_runtime_env(container_name, params, spec)
+        env_vars = _build_runtime_env(container_name, spec, params["type"])
         container.remove(force=True)
 
         try:
-            docker_client_or_default().images.pull(params["image"])
+            docker_client_or_default().images.pull(spec["image"])
         except Exception:
             pass
 
@@ -1625,13 +1533,11 @@ def create_app(docker_client=None):
             "hermit.host_port": str(host_port),
             "hermit.service_port": str(SERVICE_PORT),
             "hermit.params_version": str(CONTAINER_PARAM_SCHEMA_VERSION),
+            "hermit.cpu_cores": str(params["cpu_cores"]),
             "hermit.cpu_percent": str(params["cpu_percent"]),
-            "hermit.image": params["image"],
-            "hermit.branch": params["branch"],
-            "hermit.hls_enabled": "1" if params["hls_enabled"] else "0",
         }
         new_container = docker_client_or_default().containers.run(
-            params["image"],
+            spec["image"],
             name=container_name,
             detach=True,
             tty=True,
@@ -1646,24 +1552,18 @@ def create_app(docker_client=None):
             network="hermit-claw_openclaw-network",
             extra_hosts=["host.docker.internal:host-gateway"],
             shm_size="8g",
-            nano_cpus=int(params["cpu_percent"]) * 10_000_000,
+            **_cpu_run_kwargs(params["cpu_cores"], params["cpu_percent"]),
             device_requests=[docker.types.DeviceRequest(count=-1, capabilities=[["gpu"]])],
         )
         _write_container_params(container_name, params)
-        _sync_hls_state(container_name, params["hls_enabled"])
-        if host_port != old_host_port:
-            try:
-                frpc_sync(add_ports=[host_port], remove_ports=[old_host_port], reason=f"recreate:{container_name}")
-            except Exception as e:
-                _d("recreate", f"frpc_sync failed {container_name}: {e}")
         return {
             "container_name": new_container.name,
             "agent_type": params["type"],
             "host_port": host_port,
             "ssh_port": host_port - 10000,
             "service_port": SERVICE_PORT,
+            "cpu_cores": params["cpu_cores"],
             "cpu_percent": params["cpu_percent"],
-            "hls_enabled": params["hls_enabled"],
             "params": params,
             "recreated_at": now_iso(),
         }
@@ -1775,10 +1675,8 @@ def create_app(docker_client=None):
             p = _params_from_container(container)
             item.update({
                 "params_version": p.get("schema_version"),
+                "cpu_cores": p.get("cpu_cores"),
                 "cpu_percent": p.get("cpu_percent"),
-                "hls_enabled": p.get("hls_enabled"),
-                "image": p.get("image"),
-                "branch": p.get("branch"),
             })
         except Exception:
             pass
@@ -3816,13 +3714,12 @@ def create_app(docker_client=None):
             <span class="small" id="notice"></span>
           </div>
           <div class="row" style="margin-top:10px;">
-            <label class="param-inline">CPU 限制(%)
-              <input id="cpuPercent" type="number" min="0" max="100" value="80" style="min-width:80px;width:80px;" title="80 = 0.8 core；0 = 不限制">
+            <label class="param-inline">CPU 核数
+              <input id="cpuCores" type="number" min="1" step="1" value="1" style="min-width:80px;width:80px;" title="正整数；表示分配几个 CPU 核">
             </label>
-            <label class="param-inline"><input id="hlsEnabled" type="checkbox" checked> HLS 全量</label>
-            <input id="hostPort" type="number" min="19081" max="19999" placeholder="端口（留空自动）" style="min-width:150px;width:150px;">
-            <input id="containerImage" type="text" placeholder="镜像（留空按类型）" style="min-width:190px;width:190px;">
-            <input id="containerMounts" type="text" placeholder="挂载 host:container[:ro|rw]，多条用 ; 分隔" style="min-width:300px;flex:1;">
+            <label class="param-inline">CPU 上限(%)
+              <input id="cpuPercent" type="number" min="0" max="100" step="1" value="80" style="min-width:80px;width:80px;" title="0-100；0 = 不限制。有效核数 = 核数 × 上限 / 100">
+            </label>
           </div>
         </div>
       </div>
@@ -3850,11 +3747,8 @@ def create_app(docker_client=None):
       const agentName = document.getElementById("agentName");
       const createBtn = document.getElementById("createBtn");
       const notice = document.getElementById("notice");
+      const cpuCores = document.getElementById("cpuCores");
       const cpuPercent = document.getElementById("cpuPercent");
-      const hlsEnabled = document.getElementById("hlsEnabled");
-      const hostPort = document.getElementById("hostPort");
-      const containerImage = document.getElementById("containerImage");
-      const containerMounts = document.getElementById("containerMounts");
       const tail = 20;
 
       function showModal(title, content) {{
@@ -4118,25 +4012,33 @@ def create_app(docker_client=None):
         }};
         div.querySelector('button[data-action="recreate"]').onclick = async () => {{
           if (!managed) return;
-          const current = (item.cpu_percent === undefined || item.cpu_percent === null) ? 80 : item.cpu_percent;
-          const raw = prompt("CPU 限制（%，默认 80；0 = 不限制）", String(current));
-          if (raw === null) return;
-          const cpu = raw.trim() === "" ? 80 : Number(raw);
-          if (!Number.isFinite(cpu) || cpu < 0 || cpu > 100) {{
-            logBox.textContent += `\nERROR: CPU 限制必须是 0-100 的数字\n`;
+          const currentCores = (item.cpu_cores === undefined || item.cpu_cores === null) ? 1 : item.cpu_cores;
+          const rawCores = prompt("CPU 核数（正整数，默认 1）", String(currentCores));
+          if (rawCores === null) return;
+          const cores = rawCores.trim() === "" ? 1 : Number(rawCores);
+          if (!Number.isInteger(cores) || cores <= 0) {{
+            logBox.textContent += `\nERROR: CPU 核数必须是正整数\n`;
+            return;
+          }}
+          const currentPercent = (item.cpu_percent === undefined || item.cpu_percent === null) ? 80 : item.cpu_percent;
+          const rawPercent = prompt("CPU 上限（%，默认 80；0 = 不限制）", String(currentPercent));
+          if (rawPercent === null) return;
+          const percent = rawPercent.trim() === "" ? 80 : Number(rawPercent);
+          if (!Number.isInteger(percent) || percent < 0 || percent > 100) {{
+            logBox.textContent += `\nERROR: CPU 上限必须是 0-100 的整数\n`;
             return;
           }}
           const r = await fetch(`/api/agents/${{encodeURIComponent(item.container_name)}}/recreate`, {{
             method: "POST",
             headers: {{ "Content-Type": "application/json" }},
-            body: JSON.stringify({{ cpu_percent: cpu }}),
+            body: JSON.stringify({{ cpu_cores: cores, cpu_percent: percent }}),
           }});
           const d = await r.json();
           if (!r.ok) {{
             logBox.textContent += `\nERROR: ${{d.error || `HTTP ${{r.status}}`}}\n`;
             return;
           }}
-          logBox.textContent += `\n(recreated) ${{d.container_name}} · CPU ${{d.cpu_percent === undefined ? cpu : d.cpu_percent}}%\n`;
+          logBox.textContent += `\n(recreated) ${{d.container_name}} · CPU ${{d.cpu_cores === undefined ? cores : d.cpu_cores}} 核 × ${{d.cpu_percent === undefined ? percent : d.cpu_percent}}%\n`;
           await refreshCards();
         }};
         div.querySelector('button[data-action="switch-model"]').onclick = async (e) => {{
@@ -4686,17 +4588,23 @@ def create_app(docker_client=None):
           notice.textContent = "名称不能为空";
           return;
         }}
-        const portText = hostPort.value.trim();
-        const mountsText = containerMounts.value.trim();
-        const cpuText = cpuPercent.value.trim();
+        const coresText = cpuCores.value.trim();
+        const percentText = cpuPercent.value.trim();
+        const cores = coresText === "" ? 1 : Number(coresText);
+        const percent = percentText === "" ? 80 : Number(percentText);
+        if (!Number.isInteger(cores) || cores <= 0) {{
+          notice.textContent = "CPU 核数必须是正整数";
+          return;
+        }}
+        if (!Number.isInteger(percent) || percent < 0 || percent > 100) {{
+          notice.textContent = "CPU 上限必须是 0-100 的整数";
+          return;
+        }}
         const payload = {{
           type: agentType.value,
           name: name,
-          cpu_percent: cpuText === "" ? 80 : Number(cpuText),
-          hls_enabled: !!hlsEnabled.checked,
-          host_port: portText ? Number(portText) : null,
-          image: containerImage.value.trim(),
-          mounts: mountsText ? mountsText.split(/[;\\n]/).map((s) => s.trim()).filter(Boolean) : [],
+          cpu_cores: cores,
+          cpu_percent: percent,
         }};
         notice.textContent = "创建中...";
         try {{
