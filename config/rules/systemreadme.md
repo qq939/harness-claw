@@ -173,6 +173,19 @@ powershell -ExecutionPolicy Bypass -File tools\install-git-hooks.ps1 -Repo C:\pa
 `.gitignore` 至少包含：`logs/  node_modules/  .DS_Store  __pycache__/  *.log  .env  uploads/  dist/  build/`
 （完整格式与示例见 skill `harness-git`）
 
+**tools 与 git 凭据（固定路径，只读）**：
+
+- 宿主机 `<harness>/tools` 以只读方式挂到每张卡片的 `<project>/tools`
+  （claude：`/home/agent/.claude/workspace/project/tools`）。里面是各项目工具脚本，
+  不要期望能写；产物写到 project 下的其它目录。
+- git 凭据只有宿主机 `<harness>/tools/.git-credentials` 一份（600，已进 `.gitignore`/`.dockerignore`），
+  随 tools 同一个只读挂载进卡片。control 已注入
+  `credential.helper=store --file=<project>/tools/.git-credentials`（`GIT_CONFIG_*`），
+  所以 `git push` 不需要交互输入密码。
+- 看到 `unable to get credential storage lock ... Read-only file system` 是 git 想把凭据写回只读文件，
+  无害，不影响 fetch/push；不要为此改权限或复制凭据。
+- 凭据绝不复制进镜像或仓库；换 token 只改宿主机 `.git-credentials`，重建卡片即生效。
+
 远程仓库（GitHub）名字**必须以 `harness` 开头**，形如 `harness-<项目>`；新建仓库时直接这样命名。
 已有远程不合规：先在 GitHub 改名（旧地址会自动重定向），再 `git remote set-url origin <新地址>`。
 自检：
