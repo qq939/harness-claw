@@ -68,8 +68,10 @@ public class TvActivity extends Activity {
         requestNotificationPermission();
 
         // 公网报到 + 投屏通道都固定公网 OCS：与选服/内网可达性/电视保存的旧 base 无关
+        // 投屏只启动 WebSocket；长轮询由 KeepAliveService 看门狗在 WS 断开时兜底。
+        // 这里绝不能再无条件 start CastPoller：WS 先连上后，本 Activity 后启动的轮询
+        // 会与 WS 并行，服务器每次 wait 立即返回当前 cast，形成每秒级空转并造成卡顿。
         Announcer.start(this);
-        CastPoller.start(this, Announcer.PUBLIC_OCS_BASE);
         TvWsClient.start(Announcer.PUBLIC_OCS_BASE);
 
         // 每次进入都从 OCS 公网 registry 动态取地址并探测：保留仍可达的旧选择，

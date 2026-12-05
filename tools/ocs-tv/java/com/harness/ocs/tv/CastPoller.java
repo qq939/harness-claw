@@ -37,7 +37,9 @@ final class CastPoller {
     static void start(Context ctx, String url) {
         // 投屏通道固定公网 OCS；忽略调用方传入的本地/电视保存的旧 base
         baseUrl = Announcer.PUBLIC_OCS_BASE;
-        if (running) {
+        if (running || TvWsClient.connected()) {
+            // WS 已经连上时绝不再开长轮询：两条通道并行会让 wait 立即返回、
+            // 每秒空转，并让同一条 ctl 被处理两次。
             return;
         }
         running = true;
@@ -122,7 +124,8 @@ final class CastPoller {
         }
         HttpURLConnection conn = null;
         try {
-            URL u = new URL(trimSlash(base) + "/api/cast/wait?timeout=" + WAIT_SECONDS);
+            URL u = new URL(trimSlash(base) + "/api/cast/wait?timeout=" + WAIT_SECONDS
+                    + "&since=" + lastSeq);
             conn = (HttpURLConnection) u.openConnection();
             conn.setConnectTimeout(5000);
             conn.setReadTimeout((int) (WAIT_SECONDS * 1000 + 10000));

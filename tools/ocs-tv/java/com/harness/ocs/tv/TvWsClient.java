@@ -26,6 +26,7 @@ final class TvWsClient {
 
     private static volatile boolean running;
     private static volatile Socket socket;
+    private static volatile OutputStream heartbeatOut;
     private static String baseUrl;
 
     private TvWsClient() {
@@ -127,6 +128,26 @@ final class TvWsClient {
         Log.i(TAG, "ws 已连接 " + host + ":" + port);
         // 连上后停掉长轮询，避免两条通道重复投屏；断开时再恢复
         CastPoller.stop();
+        // 客户端每 4 秒发一次文本心跳。服务器不处理内容，但能穿过
+        // nginx/Cloudflare/frp 的空闲连接回收，避免 WS 每几秒重连后退回长轮询。
+        heartbeatOut = out;
+        Thread hb = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (running) {
+                    try {
+                        Thread.sleep(4000);
+                        OutputStream o = heartbeatOut;
+                        if (o == null) break;
+                        sendFrame(o, 0x1, "{\"type\":\"ping\"}".getBytes("UTF-8"));
+                    } catch (Exception e) {
+                        break;
+                    }
+                }
+            }
+        }, "tv-ws-heartbeat");
+        hb.setDaemon(true);
+        hb.start();
 
         while (running && !s.isClosed()) {
             int b0 = in.readUnsignedByte();
@@ -234,6 +255,7 @@ final class TvWsClient {
     }
 
     private static void closeQuietly() {
+        heartbeatOut = null;
         Socket s = socket;
         socket = null;
         if (s != null) {
