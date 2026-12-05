@@ -20,6 +20,8 @@ dist
 openai.env
 .env
 .env.*
+# git 凭据绝不进构建上下文/镜像
+**/.git-credentials
 .DS_Store
 *.swp
 *.swo

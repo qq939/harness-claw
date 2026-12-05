@@ -20,6 +20,9 @@ openai.env
 .env
 .env.*
 !.env.example
+# git 凭据：只在宿主机 tools/.git-credentials，随 tools 只读挂进卡片，绝不入库
+.git-credentials
+**/.git-credentials
 .DS_Store
 *.swp
 *.swo

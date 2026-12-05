@@ -109,6 +109,16 @@ HOST_TOOLS_ROOT_ENV = "HOST_TOOLS_ROOT"
 # 挂载 ssh/<容器名> → /home/agent/.ssh；_ensure_ssh_dir 建目录并保持 agent:agent 700。
 HOST_SSH_ROOT_ENV = "HOST_SSH_ROOT"
 
+# TOOLS_MOUNT_SUBDIR / GIT_CREDENTIALS_FILENAME：卡片里 tools 的固定挂载点与 git 凭据文件名。
+#   宿主机 <harness>/tools  →  卡片 <卡片工作目录>/tools（只读）
+#     claude/ollama → /home/agent/.claude/workspace/project/tools
+#     openclaw      → /home/agent/.openclaw/workspace/project/tools
+#   宿主机 <harness>/tools/.git-credentials 随 tools 只读挂进卡片，卡片内由 GIT_CONFIG_*
+#   把 credential.helper 指到它（见 _build_runtime_env）；secret 只存在宿主机这份文件里，
+#   不进镜像、不进任何 Git 仓库（tools/.gitignore 已忽略）。创建/重建都走 _build_runtime_volumes()。
+TOOLS_MOUNT_SUBDIR = "tools"
+GIT_CREDENTIALS_FILENAME = ".git-credentials"
+
 # ---------------------------------------------------------------------------
 # 今日花费：在卡片容器里扫今天的会话 jsonl，按 DeepSeek 官方分时价折算人民币。
 # 价格（元/百万 tokens，2026-10 官方页）：
@@ -516,6 +526,31 @@ if(v){location.href='?token='+encodeURIComponent(v);}return false;">
 </form></body></html>"""
 
 
+def derive_host_tools_root(host_workspaces_root):
+    """由宿主机 workspaces 根推导 <项目根>/tools；推不出来就返回 ""，绝不返回容器内路径。
+
+    为什么单独抽出来：control 容器里看到的 /workspaces 只是挂载点，
+    os.path.dirname("/workspaces") 是 "/"，再拼 tools 就成了容器内路径 "/tools"。
+    把它交给 Docker 当 bind source 时，Docker 会去宿主机找 /tools（Windows 上是 C:\\tools），
+    卡片里看到的是空目录或无关文件——tools 看起来"没挂上"，其实是挂错了源。
+    显式设置 HOST_TOOLS_ROOT 时以环境变量为准。
+    """
+    env_root = (os.environ.get(HOST_TOOLS_ROOT_ENV) or "").strip()
+    if env_root:
+        return env_root.replace("\\", "/")
+    ws = (host_workspaces_root or "").replace("\\", "/").rstrip("/")
+    parent = os.path.dirname(ws)
+    if not parent or parent in ("/", ""):
+        return ""
+    return os.path.join(parent, TOOLS_MOUNT_SUBDIR).replace("\\", "/")
+
+
+def _is_host_abs_path(path):
+    """宿主机绝对路径判断：POSIX(/x) 或 Windows(C:/x)；control 跑在 Linux 容器里，
+    但传给 Docker 的 bind source 是 Windows 路径，不能直接用 os.path.isabs。"""
+    return bool(path) and (path.startswith("/") or bool(re.match(r"^[A-Za-z]:/", path)))
+
+
 def create_app(docker_client=None):
     app = Flask(__name__)
     sock = Sock(app)
@@ -565,7 +600,7 @@ def create_app(docker_client=None):
         app.config["HOST_WORKSPACES_ROOT"] = host_ws
     app.config["HOST_LOGS_ROOT"] = os.path.join(os.path.dirname(host_ws), "logs")
     # 宿主机 tools 目录（项目根下 tools/），默认由 HOST_WORKSPACES_ROOT 推导（<项目根>/tools），可被 HOST_TOOLS_ROOT 覆盖。
-    app.config["HOST_TOOLS_ROOT"] = os.environ.get(HOST_TOOLS_ROOT_ENV) or os.path.join(os.path.dirname(host_ws), "tools")
+    app.config["HOST_TOOLS_ROOT"] = derive_host_tools_root(host_ws)
 
     def docker_client_or_default():
         configured = app.config.get("DOCKER_CLIENT")
@@ -603,8 +638,7 @@ def create_app(docker_client=None):
     if _self_roots:
         app.config["HOST_CONFIG_ROOT"], app.config["HOST_WORKSPACES_ROOT"] = _self_roots
         app.config["HOST_LOGS_ROOT"] = os.path.join(os.path.dirname(_self_roots[1]), "logs")
-        app.config["HOST_TOOLS_ROOT"] = (os.environ.get(HOST_TOOLS_ROOT_ENV)
-                                        or os.path.join(os.path.dirname(_self_roots[1]), "tools"))
+        app.config["HOST_TOOLS_ROOT"] = derive_host_tools_root(_self_roots[1])
 
     # 每张卡片的 ~/.ssh 持久目录根：<harness 工作目录>/ssh/<容器名>（与 workspaces/logs 同级）。
     # 这是宿主机路径，只传给 Docker 当 bind source。control 容器默认看不到 harness 根目录，
@@ -1236,6 +1270,12 @@ def create_app(docker_client=None):
         host_logs_root = app.config.get("HOST_LOGS_ROOT") or os.path.join(os.path.dirname(host_workspaces_root), "logs")
         host_tools_root = app.config["HOST_TOOLS_ROOT"]
         host_ssh_root = app.config["HOST_SSH_ROOT"]
+        # 必须是宿主机绝对路径（Windows 盘符或 POSIX /x）；"/tools" 是 control 容器内的错误推导值
+        # （见 derive_host_tools_root）。宁可建卡失败并报错，也不要静默把空目录/无关目录挂成卡片的 tools。
+        if not _is_host_abs_path(host_tools_root) or host_tools_root.rstrip("/").lower() == "/tools":
+            raise ValueError(
+                "无法确定宿主机 tools 目录（HOST_TOOLS_ROOT=%r）；"
+                "请设置环境变量 HOST_TOOLS_ROOT 指向宿主机 <harness>/tools" % (host_tools_root,))
         if agent_type in ("claude", "ollama"):
             log_bind = "/home/agent/.claude/workspace/project/logs"
         else:
@@ -1249,7 +1289,9 @@ def create_app(docker_client=None):
             # 目录由 _ensure_ssh_dir() 保证 agent:agent 700，否则 sshd StrictModes 会忽略 key。
             f"{host_ssh_root}/{container_name}": {"bind": "/home/agent/.ssh", "mode": "rw"},
             f"{host_config_root}/rules": {"bind": "/home/agent/.claude/workspace/config-rules", "mode": "ro"},
-            f"{host_tools_root}": {"bind": project_path_for_agent_type(agent_type) + "/tools", "mode": "ro"},
+            # tools 源码 + git 凭据：宿主机 <harness>/tools ↔ 卡片 <工作目录>/tools（固定路径，只读）。
+            # 凭据文件 .git-credentials 只在宿主机，随本挂载只读进容器，绝不复制进镜像/仓库。
+            f"{host_tools_root}": {"bind": project_path_for_agent_type(agent_type) + "/" + TOOLS_MOUNT_SUBDIR, "mode": "ro"},
             **_registry_volume(),
         }
 
@@ -1293,6 +1335,14 @@ def create_app(docker_client=None):
                     pass
             env_vars["OPENCLAW_GATEWAY_HOST"] = "172.30.0.10"
             env_vars["OPENCLAW_GATEWAY_PORT"] = "18790"
+        # git 凭据：tools 只读挂载里的 .git-credentials（宿主机唯一一份，gitignore 忽略）。
+        # 用 GIT_CONFIG_COUNT/KEY/VALUE 注入（git ≥2.31），不写 ~/.gitconfig —— 容器 home 不持久，
+        # 重建就丢；也不写镜像层。helper 值带参数，git 会执行 `git credential-store --file=...`。
+        tools_dir = project_path_for_agent_type(agent_type) + "/" + TOOLS_MOUNT_SUBDIR
+        env_vars["GIT_CONFIG_COUNT"] = "1"
+        env_vars["GIT_CONFIG_KEY_0"] = "credential.helper"
+        env_vars["GIT_CONFIG_VALUE_0"] = ("store --file=%s/%s"
+                                          % (tools_dir, GIT_CREDENTIALS_FILENAME))
         env_vars["HOSTNAME"] = container_name
         env_vars.pop(THINKING_LEVEL_ENV, None)
         env_vars.pop("CLAUDE_CODE_EFFORT_LEVELS", None)
