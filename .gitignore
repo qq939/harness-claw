@@ -14,6 +14,8 @@ build/
 *.log
 logs/
 workspaces/
+# 每张卡片持久化的 ~/.ssh（authorized_keys/known_hosts/私钥），绝不能入库
+/ssh/
 openai.env
 .env
 .env.*

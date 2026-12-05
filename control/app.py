@@ -104,6 +104,10 @@ HOST_WORKSPACES_ROOT_ENV = "HOST_WORKSPACES_ROOT"
 # HOST_TOOLS_ROOT_ENV: 宿主机 tools 目录环境变量名，用于把 tools 源码挂载到每个容器卡片工作目录下。
 # 使用位置：create_app（解析 app.config["HOST_TOOLS_ROOT"]，约 L154）；create_agent / recreate_agent（读取 host_tools_root 并挂载 volume）。
 HOST_TOOLS_ROOT_ENV = "HOST_TOOLS_ROOT"
+# HOST_SSH_ROOT_ENV: 宿主机 ssh 持久目录根（默认 <harness 工作目录>/ssh）。
+# 使用位置：create_app 计算 app.config["HOST_SSH_ROOT"]；_build_runtime_volumes 给每张卡片
+# 挂载 ssh/<容器名> → /home/agent/.ssh；_ensure_ssh_dir 建目录并保持 agent:agent 700。
+HOST_SSH_ROOT_ENV = "HOST_SSH_ROOT"
 
 # ---------------------------------------------------------------------------
 # 今日花费：在卡片容器里扫今天的会话 jsonl，按 DeepSeek 官方分时价折算人民币。
@@ -601,6 +605,12 @@ def create_app(docker_client=None):
         app.config["HOST_LOGS_ROOT"] = os.path.join(os.path.dirname(_self_roots[1]), "logs")
         app.config["HOST_TOOLS_ROOT"] = (os.environ.get(HOST_TOOLS_ROOT_ENV)
                                         or os.path.join(os.path.dirname(_self_roots[1]), "tools"))
+
+    # 每张卡片的 ~/.ssh 持久目录根：<harness 工作目录>/ssh/<容器名>（与 workspaces/logs 同级）。
+    # 这是宿主机路径，只传给 Docker 当 bind source。control 容器默认看不到 harness 根目录，
+    # 所以 _ensure_ssh_dir() 用一次性 helper 容器把该根挂进来建目录/改权限。
+    app.config["HOST_SSH_ROOT"] = (os.environ.get(HOST_SSH_ROOT_ENV)
+                                   or os.path.join(os.path.dirname(app.config["HOST_WORKSPACES_ROOT"]), "ssh"))
 
     def _ensure_registry_file():
         """确保注册表文件存在，且容器内 agent 用户（uid 501）可读写。
@@ -1181,12 +1191,51 @@ def create_app(docker_client=None):
             pass
         os.replace(tmp, path)
 
+    def _ensure_ssh_dir(container_name):
+        """确保宿主机 <HOST_SSH_ROOT>/<container_name> 存在且为 agent:agent 700。
+
+        为什么不直接 os.makedirs：control 容器只挂了 config/workspaces/logs，看不到
+        harness 根下的 ssh/，宿主机路径不能直接写。
+        为什么不靠 Docker 自动建 bind source：Docker Desktop 会把缺失目录建成
+        777 root:root，而**bind 根目录本身**的 mode/owner 在容器里改不动
+        （chmod/chown 返回 EPERM），sshd StrictModes 会直接忽略 authorized_keys。
+        这里把宿主机 ssh 根挂进一次性 helper 容器，对**子目录** chown/chmod——
+        子目录元数据可写，卡片以它为 bind 根时就能看到 700 agent:agent。
+        """
+        host_root = app.config["HOST_SSH_ROOT"]
+        target = f"{host_root}/{container_name}"
+        try:
+            me = docker_client_or_default().containers.get(os.environ.get("HOSTNAME") or "")
+            image = (getattr(me, "attrs", {}) or {}).get("Image") or ""
+            if not image:
+                raise RuntimeError("control image id not found")
+            docker_client_or_default().containers.run(
+                image,
+                command=["sh", "-c",
+                         'set -e; d="/ssh/$SSH_DIR_NAME"; mkdir -p "$d"; '
+                         'chown "$AGENT_UID:$AGENT_GID" "$d"; chmod 700 "$d"'],
+                entrypoint="",
+                user="root",
+                environment={"SSH_DIR_NAME": container_name,
+                             "AGENT_UID": str(AGENT_UID), "AGENT_GID": str(AGENT_GID)},
+                volumes={host_root: {"bind": "/ssh", "mode": "rw"}},
+                remove=True,
+                network_disabled=True,
+            )
+        except Exception as e:
+            # 不阻断建卡：Docker 仍会自动创建 bind source（密码登录可用），
+            # 但目录是 777 root:root，sshd StrictModes 会忽略 authorized_keys。
+            print(f"[ssh] ensure host dir {target} failed: {e}", flush=True)
+            _d("ssh", f"ensure host dir failed: {target}: {e}")
+        return target
+
     def _build_runtime_volumes(container_name, spec, agent_type):
         """卡片固定挂载；调用方不能传入/覆盖。"""
         host_config_root = app.config["HOST_CONFIG_ROOT"]
         host_workspaces_root = app.config["HOST_WORKSPACES_ROOT"]
         host_logs_root = app.config.get("HOST_LOGS_ROOT") or os.path.join(os.path.dirname(host_workspaces_root), "logs")
         host_tools_root = app.config["HOST_TOOLS_ROOT"]
+        host_ssh_root = app.config["HOST_SSH_ROOT"]
         if agent_type in ("claude", "ollama"):
             log_bind = "/home/agent/.claude/workspace/project/logs"
         else:
@@ -1196,6 +1245,9 @@ def create_app(docker_client=None):
             f"{host_workspaces_root}/{container_name}": {"bind": "/home/agent/.claude/workspace/project", "mode": "rw"},
             f"{host_workspaces_root}/{container_name}/sessions": {"bind": "/home/agent/.claude/projects", "mode": "rw"},
             f"{host_logs_root}/{container_name}": {"bind": log_bind, "mode": "rw"},
+            # ~/.ssh 持久化：宿主机 <harness>/ssh/<容器名> ↔ 卡片 /home/agent/.ssh（rw）。
+            # 目录由 _ensure_ssh_dir() 保证 agent:agent 700，否则 sshd StrictModes 会忽略 key。
+            f"{host_ssh_root}/{container_name}": {"bind": "/home/agent/.ssh", "mode": "rw"},
             f"{host_config_root}/rules": {"bind": "/home/agent/.claude/workspace/config-rules", "mode": "ro"},
             f"{host_tools_root}": {"bind": project_path_for_agent_type(agent_type) + "/tools", "mode": "ro"},
             **_registry_volume(),
@@ -1407,6 +1459,7 @@ def create_app(docker_client=None):
         # host_* 只是传给 Docker 当 bind source 的宿主机路径。目录必须是 777。
         _prepare_workspace_dirs(container_name)
         ensure_agent_profile(container_name, host_port, params["type"])
+        _ensure_ssh_dir(container_name)
         volumes = _build_runtime_volumes(container_name, spec, params["type"])
         log_config = LogConfig(type=LogConfig.types.JSON, config={"max-size": "500m", "max-file": "2"})
         env_vars = _build_runtime_env(container_name, spec, params["type"])
@@ -1469,6 +1522,7 @@ def create_app(docker_client=None):
 
         _prepare_workspace_dirs(container_name)
         ensure_agent_profile(container_name, host_port, params["type"])
+        _ensure_ssh_dir(container_name)
         volumes = _build_runtime_volumes(container_name, spec, params["type"])
         log_config = LogConfig(type=LogConfig.types.JSON, config={"max-size": "500m", "max-file": "2"})
         env_vars = _build_runtime_env(container_name, spec, params["type"])
