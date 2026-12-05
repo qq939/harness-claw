@@ -33,7 +33,7 @@ import java.util.Map;
 final class TvHttpServer {
 
     static final int PORT = 18099;
-    static final String VER = "1.18";
+    static final String VER = "1.19";
     private static final String TAG = "ocs-tv";
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -43,6 +43,8 @@ final class TvHttpServer {
     private static Context appCtx;
     /** 最后一次已接受的播放序号；停止后迟到的旧 /play 必须被丢弃。 */
     private static long lastPlaySeq;
+    /** 服务端启动 epoch；服务端重启 seq 归零时，新 epoch 必须重置 seq 闸门。 */
+    private static String lastPlayEpoch = "";
 
     private TvHttpServer() {
     }
@@ -87,8 +89,20 @@ final class TvHttpServer {
      * 下一次新投屏的 seq 必须更大。
      */
     static synchronized boolean acceptPlaySeq(long seq) {
+        return acceptPlaySeq(seq, "");
+    }
+
+    static synchronized boolean acceptPlaySeq(long seq, String epoch) {
+        String e = epoch == null ? "" : epoch.trim();
+        if (!e.isEmpty() && !e.equals(lastPlayEpoch)) {
+            // 服务端进程重启会生成新 epoch，seq 可能从 1 重新开始；
+            // 不清闸门的话，TV 会一直忽略新投屏。
+            Log.i(TAG, "新播放 epoch=" + e + "，重置 seq 闸门（旧 epoch=" + lastPlayEpoch + "）");
+            lastPlayEpoch = e;
+            lastPlaySeq = 0;
+        }
         if (seq > 0 && seq <= lastPlaySeq) {
-            Log.i(TAG, "忽略过期播放 seq=" + seq + " last=" + lastPlaySeq);
+            Log.i(TAG, "忽略过期播放 seq=" + seq + " last=" + lastPlaySeq + " epoch=" + lastPlayEpoch);
             return false;
         }
         if (seq > lastPlaySeq) {
@@ -98,8 +112,8 @@ final class TvHttpServer {
     }
 
     /** 供 CastPoller / TvWsClient 在启动播放器前调用，和 HTTP /play 共用同一闸门。 */
-    static boolean notePlaySeq(long seq) {
-        return acceptPlaySeq(seq);
+    static boolean notePlaySeq(long seq, String epoch) {
+        return acceptPlaySeq(seq, epoch);
     }
 
     private static void loop() {
@@ -211,11 +225,12 @@ final class TvHttpServer {
                 long seq = parseLong(params.get("seq"));
                 String file = params.get("file");
                 String base = params.get("base");
+                String epoch = params.get("epoch");
                 if (file == null || file.isEmpty()) {
                     respond(sock, 400, "{\"ok\":false,\"error\":\"no file\"}");
                     return;
                 }
-                if (!acceptPlaySeq(seq)) {
+                if (!acceptPlaySeq(seq, epoch)) {
                     respond(sock, 200, "{\"ok\":true,\"ignored\":true,\"seq\":" + seq + "}");
                     return;
                 }

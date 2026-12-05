@@ -26,6 +26,7 @@ final class CastPoller {
 
     private static volatile boolean running;
     private static long lastSeq = -1;
+    private static String lastEpoch = "";
     private static String baseUrl;
     private static Context appCtx;
 
@@ -80,7 +81,13 @@ final class CastPoller {
     }
 
     /** WebSocket 通道收到投屏指令时调用：逻辑与长轮询一致，复用同一套 lastSeq 去重。 */
-    static void applyCast(String file, long seq, double pos, boolean paused, float rate, String sourceBase) {
+    static void applyCast(String file, long seq, double pos, boolean paused, float rate, String sourceBase, String epoch) {
+        String e = epoch == null ? "" : epoch.trim();
+        if (!e.isEmpty() && !e.equals(lastEpoch)) {
+            // 服务端重启后 seq 会归零；新 epoch 必须重置去重窗口。
+            lastEpoch = e;
+            lastSeq = -1;
+        }
         if (file == null || file.isEmpty()) {
             // 停止：记录停止序号，之后迟到的旧 play（seq <= lastSeq）必须被忽略
             lastSeq = Math.max(lastSeq, seq);
@@ -103,7 +110,7 @@ final class CastPoller {
             lastSeq = seq;
         }
         String playBase = (sourceBase != null && !sourceBase.isEmpty()) ? sourceBase : baseUrl;
-        if (appCtx != null && playBase != null && (seq <= 0 || TvHttpServer.notePlaySeq(seq))) {
+        if (appCtx != null && playBase != null && (seq <= 0 || TvHttpServer.notePlaySeq(seq, e))) {
             startPlayer(appCtx, playBase, file, seq);
         }
     }
@@ -135,11 +142,16 @@ final class CastPoller {
             final long seq = obj.optLong("seq", 0);
             final String file = obj.isNull("file") ? "" : obj.optString("file", "");
             final String sourceBase = obj.isNull("source_base") ? "" : obj.optString("source_base", "");
+            final String epoch = obj.isNull("epoch") ? "" : obj.optString("epoch", "");
             final double pos = obj.optDouble("pos", -1);
             final boolean paused = obj.optBoolean("paused", false);
             final float rate = (float) obj.optDouble("rate", 0);
 
             if ("cast".equals(type)) {
+                if (!epoch.isEmpty() && !epoch.equals(lastEpoch)) {
+                    lastEpoch = epoch;
+                    lastSeq = -1;
+                }
                 if (file == null || file.isEmpty()) {
                     lastSeq = Math.max(lastSeq, seq);
                     MAIN.post(new Runnable() {
@@ -159,7 +171,7 @@ final class CastPoller {
                 if (seq > lastSeq) {
                     lastSeq = seq;
                 }
-                if (seq <= 0 || TvHttpServer.notePlaySeq(seq)) {
+                if (seq <= 0 || TvHttpServer.notePlaySeq(seq, epoch)) {
                     startPlayer(app, sourceBase.isEmpty() ? base : sourceBase, file, seq);
                 }
                 return;

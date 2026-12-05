@@ -176,16 +176,17 @@ final class TvWsClient {
             long seq = o.optLong("seq", 0);
             String file = o.isNull("file") ? "" : o.optString("file", "");
             String sourceBase = o.isNull("source_base") ? "" : o.optString("source_base", "");
+            String epoch = o.isNull("epoch") ? "" : o.optString("epoch", "");
             double pos = o.optDouble("pos", -1);
             boolean paused = o.optBoolean("paused", false);
             float rate = (float) o.optDouble("rate", 0);
             if ("cast".equals(type)) {
-                CastPoller.applyCast(file, seq, pos, paused, rate, sourceBase);
+                CastPoller.applyCast(file, seq, pos, paused, rate, sourceBase, epoch);
             } else if ("ctl".equals(type)) {
                 PlayerActivity.remote(pos, paused, rate);
             } else if ("stop".equals(type)) {
                 // 复用 applyCast 的停止序号，避免 stop 后旧 cast 事件重播
-                CastPoller.applyCast("", seq, pos, paused, rate, sourceBase);
+                CastPoller.applyCast("", seq, pos, paused, rate, sourceBase, epoch);
             }
         } catch (Exception e) {
             Log.w(TAG, "解析失败: " + text, e);
