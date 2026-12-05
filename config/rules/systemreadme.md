@@ -134,6 +134,18 @@ git add -A && git commit -m "描述本次变更"
 echo "$(git rev-parse --short HEAD) 描述本次变更" >> logs/commit.txt
 ```
 
+**提交信息模板（control / OCS 强制，三行缺一不可）**：
+
+```
+需求: <用户原始需求原话/摘要>
+改动: <主要文件/行为>
+测试: <实测结果：命令/接口/截图/未测项>
+```
+
+- 未 push 的上一轮提交信息不合规：先 `git commit --amend -F <msg>` 修正，再提交本轮。
+- 只写“R34”“统一参数”这类代号不算需求；必须能看出用户原话要什么。
+- 测试栏必须写实际跑过的命令/接口/截图；没测就写“未测”，不要写“通过”。
+
 `.gitignore` 至少包含：`logs/  node_modules/  .DS_Store  __pycache__/  *.log  .env  uploads/  dist/  build/`
 （完整格式与示例见 skill `harness-git`）
 

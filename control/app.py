@@ -1377,8 +1377,8 @@ def create_app(docker_client=None):
             "branch": labels.get("hermit.branch") or env.get("HERMIT_GIT_BRANCH", ""),
             "host_port": container_host_port(container),
             "mounts": [],
-            # 老卡片没有 label 时以 Docker HostConfig.NanoCpus 为准，不能凭空显示 80%
-            "cpu_percent": int(float(label_cpu)) if label_cpu not in (None, "") else actual_cpu,
+            # 老卡片没有 label 时优先沿用实际 NanoCpus；完全没有限制则按新默认 80% 重建。
+            "cpu_percent": int(float(label_cpu)) if label_cpu not in (None, "") else (actual_cpu or DEFAULT_CPU_PERCENT),
             "env": {k: v for k, v in env.items() if k not in ("HLS_CRON_ENABLED", "HLS_TIMEOUT_SECONDS")},
             "hls_enabled": hls_state,
         }
@@ -3585,6 +3585,8 @@ def create_app(docker_client=None):
         padding: 14px;
       }}
       .row {{ display:flex; gap:10px; flex-wrap:wrap; align-items:center; }}
+      .param-inline {{ display:flex; align-items:center; gap:6px; color:var(--muted); font-size:12px; white-space:nowrap; }}
+      .param-inline input[type=checkbox] {{ width:16px; height:16px; min-width:auto; padding:0; }}
       select, input, button {{
         border-radius: 10px;
         border: 1px solid rgba(255,255,255,0.16);
@@ -3745,21 +3747,6 @@ def create_app(docker_client=None):
       .task-actions {{ display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
       .task-actions button {{ padding: 5px 14px; }}
       .task-hint {{ font-size: 11px; color: var(--muted); }}
-      .param-grid {{
-        display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 10px 14px; overflow: auto; padding: 2px 0;
-      }}
-      .param-field {{ display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }}
-      .param-field.wide {{ grid-column: 1 / -1; }}
-      .param-field input[type=text], .param-field input[type=number], .param-field select,
-      .param-field textarea {{
-        background: #101024; color: #e6e6e6; border: 1px solid rgba(255,255,255,0.18);
-        border-radius: 6px; padding: 7px 9px; font-size: 12px; font-family: inherit;
-      }}
-      .param-field textarea {{ min-height: 64px; resize: vertical; font-family: Menlo, Monaco, "Courier New", monospace; }}
-      .param-field .hint {{ color: #8b93a7; font-size: 10px; line-height: 1.4; }}
-      .param-check {{ flex-direction: row; align-items: center; gap: 8px; color: var(--text); }}
-      .param-check input {{ width: 16px; height: 16px; }}
       .cmd-bar .img-preview {{
         width: 56px; height: 56px; object-fit: cover; border-radius: 6px;
         border: 1px solid rgba(58,227,116,0.6); cursor: pointer;
@@ -3819,62 +3806,29 @@ def create_app(docker_client=None):
             </select>
             <span id="thinkingHint" style="font-size:11px;opacity:.7;white-space:nowrap;"></span>
           </div>
-          <span style="flex:1;"></span>
-          <button id="createBtn" style="padding:6px 14px;background:#3AE374;color:#000;border:none;border-radius:4px;cursor:pointer;font-weight:600;">新建容器</button>
         </div>
-        <div class="sub">新建 / 重建共用同一套参数：名称、镜像/分支、端口、挂载、CPU 限制、环境变量、HLS。容器名格式：端口号-名称。</div>
+        <div class="sub">创建类型：claude / openclaw@2026.2.9；端口从 19081 递增，容器名格式：端口号-容器名称。</div>
         <div class="panel">
           <div class="row">
-            <span class="small" id="notice">R34 参数模型 v1 · CPU 默认 80% · HLS 默认全量</span>
+            <select id="agentType"></select>
+            <input id="agentName" placeholder="输入容器名称（例如 writer）" />
+            <button id="createBtn">一键创建</button>
+            <span class="small" id="notice"></span>
+          </div>
+          <div class="row" style="margin-top:10px;">
+            <label class="param-inline">CPU 限制(%)
+              <input id="cpuPercent" type="number" min="0" max="100" value="80" style="min-width:80px;width:80px;" title="80 = 0.8 core；0 = 不限制">
+            </label>
+            <label class="param-inline"><input id="hlsEnabled" type="checkbox" checked> HLS 全量</label>
+            <input id="hostPort" type="number" min="19081" max="19999" placeholder="端口（留空自动）" style="min-width:150px;width:150px;">
+            <input id="containerImage" type="text" placeholder="镜像（留空按类型）" style="min-width:190px;width:190px;">
+            <input id="containerMounts" type="text" placeholder="挂载 host:container[:ro|rw]，多条用 ; 分隔" style="min-width:300px;flex:1;">
           </div>
         </div>
       </div>
     </header>
     <main class="wrap">
       <div id="cards" class="grid"></div>
-      <div id="container-modal" class="task-modal">
-        <div class="task-dialog" style="max-width:780px;">
-          <div class="task-head">
-            <span id="param-title">新建容器</span>
-            <span class="task-status" id="param-status"></span>
-          </div>
-          <div class="param-grid">
-            <label class="param-field">名称
-              <input id="paramName" type="text" placeholder="例如 writer（必填）" autocomplete="off">
-            </label>
-            <label class="param-field">类型 / 镜像
-              <select id="paramType"></select>
-              <input id="paramImage" type="text" placeholder="留空=按类型；可填 image:tag">
-            </label>
-            <label class="param-field">代码分支
-              <input id="paramBranch" type="text" placeholder="留空=不改；重建时 git checkout">
-              <span class="hint">只在重建时切换；失败会保留旧容器不动。</span>
-            </label>
-            <label class="param-field">端口
-              <input id="paramPort" type="number" min="19081" max="19999" placeholder="留空=自动 19081+">
-            </label>
-            <label class="param-field">CPU 限制（%）
-              <input id="paramCpu" type="number" min="0" max="100" value="80">
-              <span class="hint">80 = NanoCpus 0.8 core；0 = 不限制；容器级硬限制。</span>
-            </label>
-            <label class="param-field param-check wide"><span style="white-space:nowrap;color:var(--text);">HLS 全量</span>
-              <input id="paramHls" type="checkbox" checked>
-              <span class="hint">写入 HLS_CRON_ENABLED=1 与 logs/hls_cron.json。</span>
-            </label>
-            <label class="param-field wide">挂载（每行 host:container[:ro|rw]）
-              <textarea id="paramMounts" spellcheck="false" placeholder="C:\\data:/data:ro"></textarea>
-            </label>
-            <label class="param-field wide">环境变量（每行 KEY=VALUE）
-              <textarea id="paramEnv" spellcheck="false" placeholder="FOO=bar"></textarea>
-            </label>
-          </div>
-          <div class="task-actions">
-            <button id="param-submit" style="background:#3AE374;color:#000;">创建</button>
-            <button id="param-close">取消</button>
-            <span class="task-hint">harness / hermit 同一套字段与校验 · v1</span>
-          </div>
-        </div>
-      </div>
       <div id="task-modal" class="task-modal">
         <div class="task-dialog">
           <div class="task-head">
@@ -3892,106 +3846,16 @@ def create_app(docker_client=None):
     </main>
     <script>
       const cards = document.getElementById("cards");
-      const paramType = document.getElementById("paramType");
+      const agentType = document.getElementById("agentType");
+      const agentName = document.getElementById("agentName");
       const createBtn = document.getElementById("createBtn");
       const notice = document.getElementById("notice");
+      const cpuPercent = document.getElementById("cpuPercent");
+      const hlsEnabled = document.getElementById("hlsEnabled");
+      const hostPort = document.getElementById("hostPort");
+      const containerImage = document.getElementById("containerImage");
+      const containerMounts = document.getElementById("containerMounts");
       const tail = 20;
-
-      const paramModal = document.getElementById("container-modal");
-      const paramTitle = document.getElementById("param-title");
-      const paramStatus = document.getElementById("param-status");
-      const paramName = document.getElementById("paramName");
-      const paramImage = document.getElementById("paramImage");
-      const paramBranch = document.getElementById("paramBranch");
-      const paramPort = document.getElementById("paramPort");
-      const paramCpu = document.getElementById("paramCpu");
-      const paramHls = document.getElementById("paramHls");
-      const paramMounts = document.getElementById("paramMounts");
-      const paramEnv = document.getElementById("paramEnv");
-      const paramSubmit = document.getElementById("param-submit");
-      let paramEditing = null;
-
-      function paramsFromData(p) {{
-        paramName.value = p.name || "";
-        paramType.value = p.type || (paramType.options[0] && paramType.options[0].value) || "";
-        paramImage.value = p.image || "";
-        paramBranch.value = p.branch || "";
-        paramPort.value = p.host_port || "";
-        paramCpu.value = (p.cpu_percent === undefined || p.cpu_percent === null) ? 80 : p.cpu_percent;
-        paramHls.checked = p.hls_enabled !== false;
-        paramMounts.value = (p.mounts || []).map((m) => m.source + ":" + m.target + ":" + (m.mode || "rw")).join(String.fromCharCode(10));
-        const env = p.env || {{}};
-        paramEnv.value = Object.keys(env).map((k) => k + "=" + env[k]).join(String.fromCharCode(10));
-      }}
-
-      async function openParams(name) {{
-        paramEditing = name || null;
-        paramTitle.textContent = name ? ("重建容器 · " + name) : "新建容器";
-        paramSubmit.textContent = name ? "应用参数并重建" : "创建";
-        paramStatus.textContent = name ? "读取当前参数…" : "R34 参数模型 v1";
-        paramsFromData({{ cpu_percent: 80, hls_enabled: true }});
-        paramModal.style.display = "flex";
-        if (!name) return;
-        try {{
-          const r = await fetch(`/api/agents/${{encodeURIComponent(name)}}/params`, {{ cache: "no-store" }});
-          const d = await r.json();
-          if (!r.ok) throw new Error(d.error || `HTTP ${{r.status}}`);
-          paramsFromData(d.params || {{}});
-          paramStatus.textContent = "参数模型 v" + (d.schema_version || 1);
-        }} catch (e) {{
-          paramStatus.textContent = "读取失败：" + e.message;
-        }}
-      }}
-
-      function closeParams() {{
-        paramModal.style.display = "none";
-        paramEditing = null;
-      }}
-
-      function collectParams() {{
-        const portText = paramPort.value.trim();
-        return {{
-          type: paramType.value,
-          name: paramName.value.trim(),
-          image: paramImage.value.trim(),
-          branch: paramBranch.value.trim(),
-          host_port: portText ? Number(portText) : null,
-          cpu_percent: Number(paramCpu.value || 80),
-          hls_enabled: !!paramHls.checked,
-          mounts: paramMounts.value,
-          env: paramEnv.value,
-        }};
-      }}
-
-      paramSubmit.onclick = async () => {{
-        const payload = collectParams();
-        if (!payload.name) {{ paramStatus.textContent = "名称不能为空"; return; }}
-        paramSubmit.disabled = true;
-        paramStatus.textContent = paramEditing ? "重建中（会先切换分支，再删旧容器）…" : "创建中…";
-        try {{
-          const url = paramEditing
-            ? `/api/agents/${{encodeURIComponent(paramEditing)}}/recreate`
-            : "/api/agents";
-          const r = await fetch(url, {{
-            method: "POST",
-            headers: {{ "Content-Type": "application/json" }},
-            body: JSON.stringify(payload),
-          }});
-          const d = await r.json();
-          if (!r.ok) throw new Error(d.error || `HTTP ${{r.status}}`);
-          paramStatus.textContent = "完成：" + (d.container_name || "");
-          closeParams();
-          notice.textContent = (paramEditing ? "已重建 " : "已创建 ") + (d.container_name || "");
-          await refreshCards();
-        }} catch (e) {{
-          paramStatus.textContent = "失败：" + e.message;
-        }} finally {{
-          paramSubmit.disabled = false;
-        }}
-      }};
-
-      document.getElementById("param-close").onclick = closeParams;
-      paramModal.addEventListener("click", (e) => {{ if (e.target === paramModal) closeParams(); }});
 
       function showModal(title, content) {{
         const overlay = document.createElement("div");
@@ -4028,12 +3892,12 @@ def create_app(docker_client=None):
       async function loadTypes() {{
         const res = await fetch("/api/agent-types", {{ cache: "no-store" }});
         const data = await res.json();
-        paramType.innerHTML = "";
+        agentType.innerHTML = "";
         for (const item of data.items || []) {{
           const op = document.createElement("option");
           op.value = item.value;
           op.textContent = item.label;
-          paramType.appendChild(op);
+          agentType.appendChild(op);
         }}
       }}
 
@@ -4145,7 +4009,7 @@ def create_app(docker_client=None):
                     </select>
                   </div>
                 </div>
-                <div class="meta">${{item.agent_type}} · ${{item.host_port}}:{SERVICE_PORT} · CPU ${{item.cpu_percent ? item.cpu_percent + '%' : '未限制'}} · HLS ${{item.hls_enabled ? '全量' : '关'}} · SSH:${{item.ssh_port}}<span class="cost-slot">${{badgeHtml(item)}}</span></div>
+                <div class="meta">${{item.agent_type}} · ${{item.host_port}}:{SERVICE_PORT} · SSH:${{item.ssh_port}}<span class="cost-slot">${{badgeHtml(item)}}</span></div>
               </div>
             </div>
             <div class="meta ${{stCls}}" data-status="${{item.status}}" data-port="${{item.host_port}}" style="display:flex;align-items:center;gap:6px;">
@@ -4159,7 +4023,7 @@ def create_app(docker_client=None):
             <button data-action="switch-model" title="查看这张卡片当前用的模型（模型由 harness-llm-gateway 统一出口，点左上角 HARNESS 标题可切换）">查看模型</button>
             <button data-action="refresh">刷新日志</button>
             <button data-action="download">下载日志</button>
-            <button data-action="recreate" title="打开统一参数卡片，编辑后重建">编辑/重建</button>
+            <button data-action="recreate">重建</button>
             <button data-action="cleanup-context">清理上下文</button>
             <button class="register-btn" data-action="register" data-registered="${{item.registered ? '1' : '0'}}">${{item.registered ? '已注册' : '注册'}}</button>
             <button class="port-btn" data-action="port" data-ports="${{(item.ports || []).join('\\n')}}">端口</button>
@@ -4254,7 +4118,26 @@ def create_app(docker_client=None):
         }};
         div.querySelector('button[data-action="recreate"]').onclick = async () => {{
           if (!managed) return;
-          await openParams(item.container_name);
+          const current = (item.cpu_percent === undefined || item.cpu_percent === null) ? 80 : item.cpu_percent;
+          const raw = prompt("CPU 限制（%，默认 80；0 = 不限制）", String(current));
+          if (raw === null) return;
+          const cpu = raw.trim() === "" ? 80 : Number(raw);
+          if (!Number.isFinite(cpu) || cpu < 0 || cpu > 100) {{
+            logBox.textContent += `\nERROR: CPU 限制必须是 0-100 的数字\n`;
+            return;
+          }}
+          const r = await fetch(`/api/agents/${{encodeURIComponent(item.container_name)}}/recreate`, {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify({{ cpu_percent: cpu }}),
+          }});
+          const d = await r.json();
+          if (!r.ok) {{
+            logBox.textContent += `\nERROR: ${{d.error || `HTTP ${{r.status}}`}}\n`;
+            return;
+          }}
+          logBox.textContent += `\n(recreated) ${{d.container_name}} · CPU ${{d.cpu_percent === undefined ? cpu : d.cpu_percent}}%\n`;
+          await refreshCards();
         }};
         div.querySelector('button[data-action="switch-model"]').onclick = async (e) => {{
           e.stopPropagation();
@@ -4798,7 +4681,41 @@ def create_app(docker_client=None):
       }}
 
       createBtn.onclick = async () => {{
-        await openParams(null);
+        const name = agentName.value.trim();
+        if (!name) {{
+          notice.textContent = "名称不能为空";
+          return;
+        }}
+        const portText = hostPort.value.trim();
+        const mountsText = containerMounts.value.trim();
+        const cpuText = cpuPercent.value.trim();
+        const payload = {{
+          type: agentType.value,
+          name: name,
+          cpu_percent: cpuText === "" ? 80 : Number(cpuText),
+          hls_enabled: !!hlsEnabled.checked,
+          host_port: portText ? Number(portText) : null,
+          image: containerImage.value.trim(),
+          mounts: mountsText ? mountsText.split(/[;\\n]/).map((s) => s.trim()).filter(Boolean) : [],
+        }};
+        notice.textContent = "创建中...";
+        try {{
+          const res = await fetch("/api/agents", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify(payload),
+          }});
+          const data = await res.json();
+          if (!res.ok) {{
+            notice.textContent = data.error || `HTTP ${{res.status}}`;
+            return;
+          }}
+          notice.textContent = `已创建 ${{data.container_name}}`;
+          agentName.value = "";
+          await refreshCards();
+        }} catch (e) {{
+          notice.textContent = "请求失败：" + e.message;
+        }}
       }};
 
       // 思考程度：高 / 中 / 低（写配置，不重启；卡片重启后生效）
