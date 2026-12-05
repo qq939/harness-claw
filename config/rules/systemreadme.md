@@ -146,6 +146,30 @@ echo "$(git rev-parse --short HEAD) 描述本次变更" >> logs/commit.txt
 - 只写“R34”“统一参数”这类代号不算需求；必须能看出用户原话要什么。
 - 测试栏必须写实际跑过的命令/接口/截图；没测就写“未测”，不要写“通过”。
 
+**提交后必须 push —— 本地提交未 push 视为未完成**：
+
+- 有远端：`git push origin <当前分支>`；当前分支没有 upstream 且确实要共享时，`git push -u origin <当前分支>`。
+- 汇报时必须给出 `git log origin/<分支>..<分支>` 为空；只 commit 不 push 不算交付。
+- 没有 remote / 没有 upstream：不要伪造 remote、不要硬推新分支；写明「无远端/无 upstream，未 push」及原因。
+- 已 push 的历史不改写：message 不合规就追加说明提交；不 `--amend` 已共享提交、不 `rebase` 共享历史、不 `push --force`。
+- 未 push 的本地提交可以 `git commit --amend -F msg.txt` 改成三段式（先确认 `HEAD^{tree}` 不变）。
+
+**commit-msg 三段式校验（每个仓库装一次，幂等）**：
+
+hook 源文件 `config/rules/commit-msg`，容器内以只读方式挂载在
+`/home/agent/.claude/workspace/config-rules/commit-msg`：
+
+```bash
+# 容器内（project 目录下）
+mkdir -p .git/hooks && cp ../config-rules/commit-msg .git/hooks/commit-msg && chmod +x .git/hooks/commit-msg
+
+# 宿主机 harness 仓库（默认装到本仓库，可指定其它仓库）
+sh tools/install-git-hooks.sh
+powershell -ExecutionPolicy Bypass -File tools\install-git-hooks.ps1 -Repo C:\path\to\repo
+```
+
+不合规直接拒绝提交；临时绕过 `GIT_COMMIT_MSG_SKIP=1 git commit ...`，merge/squash 自动放行。
+
 `.gitignore` 至少包含：`logs/  node_modules/  .DS_Store  __pycache__/  *.log  .env  uploads/  dist/  build/`
 （完整格式与示例见 skill `harness-git`）
 
