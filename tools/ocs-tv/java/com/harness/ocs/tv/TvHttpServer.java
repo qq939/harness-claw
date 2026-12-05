@@ -33,7 +33,7 @@ import java.util.Map;
 final class TvHttpServer {
 
     static final int PORT = 18099;
-    static final String VER = "1.16";
+    static final String VER = "1.18";
     private static final String TAG = "ocs-tv";
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -41,6 +41,8 @@ final class TvHttpServer {
     private static ServerSocket server;
     private static volatile boolean running;
     private static Context appCtx;
+    /** 最后一次已接受的播放序号；停止后迟到的旧 /play 必须被丢弃。 */
+    private static long lastPlaySeq;
 
     private TvHttpServer() {
     }
@@ -77,6 +79,27 @@ final class TvHttpServer {
     /** 看门狗用：监听线程是否还活着（不判断端口是否 bind 成功）。 */
     static boolean isRunning() {
         return running;
+    }
+
+    /**
+     * 播放序号闸门：只接受比“最后一次播放”更大的序号。
+     * 停止时保留 lastPlaySeq，因此停止后迟到的旧 /play 或旧 cast 事件不会再起播；
+     * 下一次新投屏的 seq 必须更大。
+     */
+    static synchronized boolean acceptPlaySeq(long seq) {
+        if (seq > 0 && seq <= lastPlaySeq) {
+            Log.i(TAG, "忽略过期播放 seq=" + seq + " last=" + lastPlaySeq);
+            return false;
+        }
+        if (seq > lastPlaySeq) {
+            lastPlaySeq = seq;
+        }
+        return true;
+    }
+
+    /** 供 CastPoller / TvWsClient 在启动播放器前调用，和 HTTP /play 共用同一闸门。 */
+    static boolean notePlaySeq(long seq) {
+        return acceptPlaySeq(seq);
     }
 
     private static void loop() {
@@ -190,6 +213,10 @@ final class TvHttpServer {
                 String base = params.get("base");
                 if (file == null || file.isEmpty()) {
                     respond(sock, 400, "{\"ok\":false,\"error\":\"no file\"}");
+                    return;
+                }
+                if (!acceptPlaySeq(seq)) {
+                    respond(sock, 200, "{\"ok\":true,\"ignored\":true,\"seq\":" + seq + "}");
                     return;
                 }
                 play(file, base, seq);

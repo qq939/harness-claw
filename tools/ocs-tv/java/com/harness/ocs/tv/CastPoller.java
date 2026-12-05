@@ -80,9 +80,10 @@ final class CastPoller {
     }
 
     /** WebSocket 通道收到投屏指令时调用：逻辑与长轮询一致，复用同一套 lastSeq 去重。 */
-    static void applyCast(String file, long seq, double pos, boolean paused, float rate) {
+    static void applyCast(String file, long seq, double pos, boolean paused, float rate, String sourceBase) {
         if (file == null || file.isEmpty()) {
-            lastSeq = seq;
+            // 停止：记录停止序号，之后迟到的旧 play（seq <= lastSeq）必须被忽略
+            lastSeq = Math.max(lastSeq, seq);
             MAIN.post(new Runnable() {
                 @Override
                 public void run() {
@@ -91,15 +92,19 @@ final class CastPoller {
             });
             return;
         }
-        if (seq != lastSeq) {
-            lastSeq = seq;
-            if (appCtx != null && baseUrl != null) {
-                startPlayer(appCtx, baseUrl, file, seq);
+        // 单调序号：旧事件不能覆盖停止，也不能让已停止的播放重新起播
+        if (seq > 0 && seq <= lastSeq) {
+            if (seq == lastSeq && pos >= 0) {
+                PlayerActivity.remote(pos, paused, rate);
             }
             return;
         }
-        if (pos >= 0) {
-            PlayerActivity.remote(pos, paused, rate);
+        if (seq > lastSeq) {
+            lastSeq = seq;
+        }
+        String playBase = (sourceBase != null && !sourceBase.isEmpty()) ? sourceBase : baseUrl;
+        if (appCtx != null && playBase != null && (seq <= 0 || TvHttpServer.notePlaySeq(seq))) {
+            startPlayer(appCtx, playBase, file, seq);
         }
     }
 
@@ -129,13 +134,14 @@ final class CastPoller {
             String type = obj.optString("type", "");
             final long seq = obj.optLong("seq", 0);
             final String file = obj.isNull("file") ? "" : obj.optString("file", "");
+            final String sourceBase = obj.isNull("source_base") ? "" : obj.optString("source_base", "");
             final double pos = obj.optDouble("pos", -1);
             final boolean paused = obj.optBoolean("paused", false);
             final float rate = (float) obj.optDouble("rate", 0);
 
             if ("cast".equals(type)) {
                 if (file == null || file.isEmpty()) {
-                    lastSeq = seq;
+                    lastSeq = Math.max(lastSeq, seq);
                     MAIN.post(new Runnable() {
                         @Override
                         public void run() {
@@ -144,11 +150,17 @@ final class CastPoller {
                     });
                     return;
                 }
-                if (seq != lastSeq) {
+                if (seq > 0 && seq <= lastSeq) {
+                    if (seq == lastSeq && pos >= 0) {
+                        PlayerActivity.remote(pos, paused, rate);
+                    }
+                    return;
+                }
+                if (seq > lastSeq) {
                     lastSeq = seq;
-                    startPlayer(app, base, file, seq);
-                } else if (pos >= 0) {
-                    PlayerActivity.remote(pos, paused, rate);
+                }
+                if (seq <= 0 || TvHttpServer.notePlaySeq(seq)) {
+                    startPlayer(app, sourceBase.isEmpty() ? base : sourceBase, file, seq);
                 }
                 return;
             }
