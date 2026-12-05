@@ -66,6 +66,28 @@ AGENT_SPECS = {
     "ollama": {"image": "hermit-agent-ollama:latest", "config_subdir": "ollama"},
     "openclaw@2026.2.9": {"image": "hermit-agent-openclaw-2026.2.9:latest", "config_subdir": "openclaw"},
 }
+# R34：harness 与 hermit 必须使用同一套新建/重建参数模型（字段名/默认值/校验一致）。
+# 版本号改动时两边 control/app.py 必须同步；/api/container-param-schema 可直接对照。
+CONTAINER_PARAM_SCHEMA_VERSION = 1
+DEFAULT_CPU_PERCENT = 80
+HLS_TIMEOUT_SECONDS = 180
+CONTAINER_PARAM_SCHEMA = {
+    "version": CONTAINER_PARAM_SCHEMA_VERSION,
+    "fields": [
+        {"name": "name", "label": "名称", "type": "string", "required_on_create": True},
+        {"name": "type", "label": "类型", "type": "select", "options": list(AGENT_SPECS)},
+        {"name": "image", "label": "镜像/分支", "type": "image", "default": ""},
+        {"name": "branch", "label": "代码分支", "type": "string", "default": ""},
+        {"name": "host_port", "label": "端口", "type": "int", "min": 19081, "max": 19999},
+        {"name": "mounts", "label": "挂载", "type": "mounts", "default": []},
+        {"name": "cpu_percent", "label": "CPU 限制(%)", "type": "int", "min": 0, "max": 100,
+         "default": DEFAULT_CPU_PERCENT},
+        {"name": "env", "label": "环境变量", "type": "env", "default": {}},
+        {"name": "hls_enabled", "label": "HLS 全量", "type": "bool", "default": True},
+    ],
+    "defaults": {"cpu_percent": DEFAULT_CPU_PERCENT, "hls_enabled": True,
+                 "hls_timeout_seconds": HLS_TIMEOUT_SECONDS},
+}
 # Used in API handlers (line 259, 300, 310) as default line count shown in each card.
 DEFAULT_TAIL_LINES = 200
 # Used in _safe_name_part (line 92) to sanitize user-provided agent names.
@@ -430,9 +452,86 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
+# ---------------------------------------------------------------------------
+# HTTP 鉴权：整站要求 CONTROL_TOKEN，来源优先级
+#   X-Control-Token 头 > Authorization: Bearer > ?token= > ctl_token cookie。
+#   2026-11-27：公网面板无鉴权被扫到，外部批量建卡（20004-20008 注入探测），故整站加锁；
+#   首次带 ?token= 访问后写入 30 天 cookie，面板内相对路径请求不再需要手带参数。
+#   与 WebSocket 的 WS_TOKEN 相互独立（WS 仍走各自的 ?token= 校验）。
+# ---------------------------------------------------------------------------
+CONTROL_TOKEN_ENV = "CONTROL_TOKEN"
+CONTROL_TOKEN_DEFAULT = "agent"
+
+
+def control_token():
+    return (os.environ.get(CONTROL_TOKEN_ENV) or CONTROL_TOKEN_DEFAULT).strip()
+
+
+def control_token_given():
+    given = (request.headers.get("X-Control-Token") or "").strip()
+    if not given:
+        auth = (request.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            given = auth[7:].strip()
+    if not given:
+        given = (request.args.get("token") or "").strip()
+    if not given:
+        given = (request.cookies.get("ctl_token") or "").strip()
+    return given
+
+
+def control_token_ok():
+    expected = control_token()
+    if not expected:
+        return True
+    return control_token_given() == expected
+
+
+CONTROL_LOGIN_HTML = """<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><title>Hermit 控制面板</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#0e1116;color:#e6edf3;
+display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+form{background:#161b22;padding:28px 32px;border-radius:12px;border:1px solid #30363d;max-width:420px}
+input{font-size:16px;padding:8px 10px;border-radius:6px;border:1px solid #30363d;background:#0d1117;
+color:#e6edf3;width:220px}
+button{margin-left:8px;font-size:16px;padding:8px 14px;border-radius:6px;border:0;background:#238636;
+color:#fff;cursor:pointer}
+p{color:#8b949e;font-size:13px;line-height:1.6;margin:14px 0 0}
+code{background:#0d1117;padding:1px 5px;border-radius:4px}
+</style></head>
+<body><form method="get" onsubmit="var v=document.getElementById('t').value.trim();
+if(v){location.href='?token='+encodeURIComponent(v);}return false;">
+<div style="font-size:18px;font-weight:600;margin-bottom:14px">控制面板需要 Token</div>
+<input id="t" type="password" placeholder="token" autofocus><button type="submit">进入</button>
+<p>首次访问：在地址后加 <code>?token=&lt;token&gt;</code>，通过后会记住 30 天。<br>
+接口调用：请求头 <code>X-Control-Token: &lt;token&gt;</code> 或 <code>Authorization: Bearer &lt;token&gt;</code>。</p>
+</form></body></html>"""
+
+
 def create_app(docker_client=None):
     app = Flask(__name__)
     sock = Sock(app)
+
+    @app.before_request
+    def _require_control_token():
+        if request.path in ("/healthz", "/favicon.ico"):
+            return None
+        if control_token_ok():
+            return None
+        if (request.args.get("token") or "").strip():
+            return "token 不正确", 401
+        if "text/html" in (request.headers.get("Accept") or ""):
+            return CONTROL_LOGIN_HTML, 401
+        return jsonify({"error": "unauthorized",
+                        "hint": "加 ?token=<token>，或请求头 X-Control-Token / Authorization: Bearer"}), 401
+
+    @app.after_request
+    def _remember_control_token(resp):
+        if (request.args.get("token") or "").strip() and control_token_ok():
+            resp.set_cookie("ctl_token", control_token(), max_age=2592000, httponly=True, samesite="Lax")
+        return resp
     app.config["DOCKER_CLIENT"] = docker_client
     app.config["CONFIG_ROOT"] = "/config"
     app.config["WORKSPACES_ROOT"] = "/workspaces"
@@ -1017,6 +1116,276 @@ def create_app(docker_client=None):
         base = base.strip("-")
         return base or "agent"
 
+    def _parse_cpu_percent(raw):
+        """R34：CPU 限制统一用百分比（80 = NanoCpus 0.8 core；0 = 不限制）。"""
+        if raw is None or raw == "":
+            return DEFAULT_CPU_PERCENT
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise ValueError("CPU 限制必须是数字（百分比 0-100）")
+        if value < 0 or value > 100:
+            raise ValueError("CPU 限制必须在 0-100 之间（0=不限制）")
+        return int(round(value))
+
+    def _parse_env(raw):
+        """接受 {K:V} 或每行 KEY=VALUE；拒绝非法 key。"""
+        env = {}
+        if raw is None or raw == "":
+            return env
+        if isinstance(raw, dict):
+            items = raw.items()
+        elif isinstance(raw, str):
+            items = []
+            for line in raw.replace("\r\n", "\n").split("\n"):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if "=" not in line:
+                    raise ValueError(f"环境变量格式错误（缺 =）：{line}")
+                items.append(line.split("=", 1))
+        else:
+            raise ValueError("环境变量必须是对象或 KEY=VALUE 文本")
+        for key, value in items:
+            key = str(key).strip()
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", key):
+                raise ValueError(f"非法环境变量名：{key}")
+            value = str(value)
+            if len(value) > 8192:
+                raise ValueError(f"环境变量 {key} 过长（>8192）")
+            env[key] = value
+        return env
+
+    def _parse_mounts(raw):
+        """接受 mounts 列表或每行 host:container[:ro|rw]；拒绝覆盖卡片固定挂载点。"""
+        reserved = {
+            "/agent-config", "/config", "/home/agent/.claude/projects",
+            "/home/agent/.claude/workspace/config-rules",
+            "/home/agent/.claude/workspace/project",
+            "/home/agent/.openclaw/workspace/project",
+        }
+        lines = []
+        if raw is None or raw == "":
+            return []
+        if isinstance(raw, str):
+            lines = [x.strip() for x in raw.replace("\r\n", "\n").split("\n") if x.strip()]
+        elif isinstance(raw, list):
+            lines = raw
+        else:
+            raise ValueError("挂载必须是列表或每行一条文本")
+        mounts = []
+        for item in lines:
+            if isinstance(item, dict):
+                source = str(item.get("source") or "").strip()
+                target = str(item.get("target") or "").strip()
+                mode = str(item.get("mode") or "rw").strip()
+            else:
+                text = str(item).strip()
+                m = re.fullmatch(r"(.+):(/[^:]+)(?::(ro|rw))?", text)
+                if not m:
+                    raise ValueError(f"挂载格式错误（host:container[:ro|rw]）：{text}")
+                source, target, mode = m.group(1).strip(), m.group(2).strip(), (m.group(3) or "rw")
+            if not source or not (re.match(r"^[A-Za-z]:[\\/]", source) or source.startswith("/")):
+                raise ValueError(f"挂载源必须是绝对路径：{source}")
+            if not target.startswith("/") or ".." in target.split("/"):
+                raise ValueError(f"挂载目标必须是容器内绝对路径：{target}")
+            if target.rstrip("/") in reserved:
+                raise ValueError(f"挂载目标 {target} 是卡片保留路径，不能覆盖")
+            if mode not in ("ro", "rw"):
+                raise ValueError(f"挂载模式只能是 ro/rw：{mode}")
+            mounts.append({"source": source, "target": target, "mode": mode})
+        return mounts
+
+    def _normalize_container_params(body, agent_type=None, name=None, existing=None):
+        """R34 统一参数模型：新建/重建共用同一份解析与校验。"""
+        body = body or {}
+        existing = existing or {}
+        atype = (body.get("type") or body.get("agent_type") or agent_type or existing.get("type") or "").strip()
+        if atype not in AGENT_SPECS:
+            raise ValueError("Unsupported agent type")
+        spec = AGENT_SPECS[atype]
+        raw_name = body.get("name", name if name is not None else existing.get("name", ""))
+        base_name = _safe_name_part(raw_name)
+        image = str(body.get("image") or existing.get("image") or spec["image"]).strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:@+-]{0,199}", image):
+            raise ValueError("镜像名非法（只允许字母数字 . _ / : @ + -）")
+        branch = str(body.get("branch") or existing.get("branch") or "").strip()
+        if branch and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", branch):
+            raise ValueError("分支名非法（只允许字母数字 . _ / -）")
+        raw_port = body.get("host_port", existing.get("host_port"))
+        if raw_port in (None, ""):
+            host_port = None
+        else:
+            try:
+                host_port = int(raw_port)
+            except (TypeError, ValueError):
+                raise ValueError("端口必须是整数")
+            if host_port < START_HOST_PORT or host_port > END_HOST_PORT:
+                raise ValueError(f"端口必须在 {START_HOST_PORT}-{END_HOST_PORT}")
+        return {
+            "schema_version": CONTAINER_PARAM_SCHEMA_VERSION,
+            "name": base_name,
+            "type": atype,
+            "image": image,
+            "branch": branch,
+            "host_port": host_port,
+            "mounts": _parse_mounts(body.get("mounts", existing.get("mounts"))),
+            "cpu_percent": _parse_cpu_percent(body.get("cpu_percent", existing.get("cpu_percent"))),
+            "env": _parse_env(body.get("env", existing.get("env"))),
+            "hls_enabled": bool(body.get("hls_enabled", existing.get("hls_enabled", True))),
+        }
+
+    def _container_params_path(container_name):
+        return os.path.join(app.config["WORKSPACES_ROOT"], container_name, "config", "container.json")
+
+    def _read_container_params(container_name):
+        try:
+            with open(_container_params_path(container_name), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _write_container_params(container_name, params):
+        path = _container_params_path(container_name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(params, f, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp, path)
+
+    def _sync_hls_state(container_name, hls_enabled):
+        """R34：HLS 开关落到卡片 logs/hls_cron.json（OCS/ODS/obs 读同一状态文件）。"""
+        path = os.path.join(app.config["LOGS_ROOT"], container_name, "hls_cron.json")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"enabled": bool(hls_enabled), "updated_at": now_iso()}, f)
+        except Exception as e:
+            _d("params", f"hls state write failed {path}: {e}")
+
+    def _extra_volumes(params):
+        volumes = {}
+        for m in params.get("mounts") or []:
+            volumes[m["source"]] = {"bind": m["target"], "mode": m.get("mode", "rw")}
+        return volumes
+
+    def _build_runtime_volumes(container_name, params, spec):
+        host_config_root = app.config["HOST_CONFIG_ROOT"]
+        host_workspaces_root = app.config["HOST_WORKSPACES_ROOT"]
+        host_logs_root = app.config.get("HOST_LOGS_ROOT") or os.path.join(os.path.dirname(host_workspaces_root), "logs")
+        host_tools_root = app.config["HOST_TOOLS_ROOT"]
+        if params["type"] in ("claude", "ollama"):
+            log_bind = "/home/agent/.claude/workspace/project/logs"
+        else:
+            log_bind = "/home/agent/.openclaw/workspace/project/logs"
+        return {
+            f"{host_config_root}/{spec['config_subdir']}": {"bind": "/agent-config", "mode": "ro"},
+            f"{host_workspaces_root}/{container_name}": {"bind": "/home/agent/.claude/workspace/project", "mode": "rw"},
+            f"{host_workspaces_root}/{container_name}/sessions": {"bind": "/home/agent/.claude/projects", "mode": "rw"},
+            f"{host_logs_root}/{container_name}": {"bind": log_bind, "mode": "rw"},
+            f"{host_config_root}/rules": {"bind": "/home/agent/.claude/workspace/config-rules", "mode": "ro"},
+            f"{host_tools_root}": {"bind": project_path_for_agent_type(params["type"]) + "/tools", "mode": "ro"},
+            **_registry_volume(),
+            **_extra_volumes(params),
+        }
+
+    def _build_runtime_env(container_name, params, spec):
+        env_vars = {"TZ": "Asia/Shanghai"}
+        config_root = app.config["CONFIG_ROOT"]
+        if params["type"] in ("claude", "ollama"):
+            settings_path = os.path.join(config_root, spec["config_subdir"], "settings.json")
+            if os.path.exists(settings_path):
+                try:
+                    with open(settings_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data.get("env"), dict):
+                        for k, v in data["env"].items():
+                            env_vars[k] = str(v)
+                except Exception:
+                    pass
+            config_path = os.path.join(config_root, spec["config_subdir"], "config.json")
+            if os.path.exists(config_path):
+                try:
+                    with open(config_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    for provider in (((data.get("claude") or {}).get("providers") or {}).values()):
+                        env_cfg = ((provider or {}).get("settingsConfig") or {}).get("env") or {}
+                        if env_cfg.get("ANTHROPIC_AUTH_TOKEN"):
+                            env_vars["ANTHROPIC_AUTH_TOKEN"] = str(env_cfg["ANTHROPIC_AUTH_TOKEN"])
+                            break
+                except Exception:
+                    pass
+        elif params["type"] == "openclaw@2026.2.9":
+            openclaw_path = os.path.join(config_root, spec["config_subdir"], "openclaw.json")
+            if os.path.exists(openclaw_path):
+                try:
+                    with open(openclaw_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    token = ((data.get("gateway") or {}).get("auth") or {}).get("token")
+                    if token:
+                        env_vars["OPENCLAW_GATEWAY_TOKEN"] = str(token)
+                except Exception:
+                    pass
+            env_vars["OPENCLAW_GATEWAY_HOST"] = "172.30.0.10"
+            env_vars["OPENCLAW_GATEWAY_PORT"] = "18790"
+        # 用户参数后覆盖默认注入，但运行身份/HLS 由控制面兜底
+        env_vars.update(params.get("env") or {})
+        if params.get("branch"):
+            env_vars["HERMIT_GIT_BRANCH"] = params["branch"]
+        env_vars["HLS_CRON_ENABLED"] = "1" if params.get("hls_enabled", True) else "0"
+        env_vars["HLS_TIMEOUT_SECONDS"] = str(HLS_TIMEOUT_SECONDS)
+        env_vars["HOSTNAME"] = container_name
+        env_vars.pop(THINKING_LEVEL_ENV, None)
+        env_vars.pop("CLAUDE_CODE_EFFORT_LEVELS", None)
+        return env_vars
+
+    def _read_hls_state(container_name):
+        try:
+            with open(os.path.join(app.config["LOGS_ROOT"], container_name, "hls_cron.json"), "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            return bool(data.get("enabled"))
+        except Exception:
+            return None
+
+    def _params_from_container(container):
+        """已有卡片：优先读 container.json；老卡片从 Docker 实际限制/env/labels/状态文件推导。"""
+        name = container.name
+        stored = _read_container_params(name)
+        labels = ((container.attrs or {}).get("Config", {}) or {}).get("Labels", {}) or {}
+        env = {}
+        for item in ((container.attrs or {}).get("Config", {}) or {}).get("Env", []) or []:
+            if "=" in item:
+                k, v = item.split("=", 1)
+                if k in ("HLS_CRON_ENABLED", "HLS_TIMEOUT_SECONDS", "HERMIT_GIT_BRANCH"):
+                    env[k] = v
+        nano = int(((container.attrs or {}).get("HostConfig", {}) or {}).get("NanoCpus") or 0)
+        actual_cpu = int(round(nano / 10_000_000)) if nano else 0
+        label_cpu = labels.get("hermit.cpu_percent")
+        hls_state = _read_hls_state(name)
+        if hls_state is None:
+            hls_state = str(env.get("HLS_CRON_ENABLED", labels.get("hermit.hls_enabled", "0"))).lower() not in ("0", "false", "no")
+        params = {
+            "schema_version": CONTAINER_PARAM_SCHEMA_VERSION,
+            "name": derive_agent_basename(name),
+            "type": labels.get("hermit.agent_type", ""),
+            "image": labels.get("hermit.image") or AGENT_SPECS.get(labels.get("hermit.agent_type", ""), {}).get("image", ""),
+            "branch": labels.get("hermit.branch") or env.get("HERMIT_GIT_BRANCH", ""),
+            "host_port": container_host_port(container),
+            "mounts": [],
+            # 老卡片没有 label 时以 Docker HostConfig.NanoCpus 为准，不能凭空显示 80%
+            "cpu_percent": int(float(label_cpu)) if label_cpu not in (None, "") else actual_cpu,
+            "env": {k: v for k, v in env.items() if k not in ("HLS_CRON_ENABLED", "HLS_TIMEOUT_SECONDS")},
+            "hls_enabled": hls_state,
+        }
+        params.update({k: v for k, v in stored.items() if v not in (None, "")})
+        return params
+
+
     def _tail_logs(container, tail):
         labels = ((getattr(container, "attrs", {}) or {}).get("Config", {}) or {}).get("Labels", {}) or (getattr(container, "labels", {}) or {})
         agent_type = labels.get("hermit.agent_type", "")
@@ -1129,99 +1498,40 @@ def create_app(docker_client=None):
         _d("create", f"ENTRY: type={agent_type} name={custom_name}")
         if agent_type not in AGENT_SPECS:
             raise ValueError("Unsupported agent type")
-        spec = AGENT_SPECS[agent_type]
-        host_port = find_next_port()
-        normalized_name = _safe_name_part(custom_name)
+        if not str(custom_name or "").strip():
+            raise ValueError("容器名称不能为空")
+        params = _normalize_container_params(body or {}, agent_type=agent_type, name=custom_name)
+        spec = AGENT_SPECS[params["type"]]
+        host_port = params["host_port"]
+        if host_port is None:
+            host_port = find_next_port()
+        else:
+            for c in display_containers():
+                if container_host_port(c) == host_port:
+                    raise ValueError(f"宿主端口 {host_port} 已被 {c.name} 占用")
+        normalized_name = params["name"]
         container_name = f"{host_port}-{normalized_name}"
-        _d("create", f"container={container_name} host_port={host_port}")
-        body = body or {}
+        params["host_port"] = host_port
+        params["name"] = normalized_name
+        _d("create", f"container={container_name} host_port={host_port} cpu={params['cpu_percent']}%")
         labels = {
             MANAGED_LABEL_KEY: MANAGED_LABEL_VALUE,
-            "hermit.agent_type": agent_type,
+            "hermit.agent_type": params["type"],
             "hermit.host_port": str(host_port),
             "hermit.service_port": str(SERVICE_PORT),
+            "hermit.params_version": str(CONTAINER_PARAM_SCHEMA_VERSION),
+            "hermit.cpu_percent": str(params["cpu_percent"]),
+            "hermit.image": params["image"],
+            "hermit.branch": params["branch"],
+            "hermit.hls_enabled": "1" if params["hls_enabled"] else "0",
         }
-        host_config_root = app.config["HOST_CONFIG_ROOT"]
-        host_workspaces_root = app.config["HOST_WORKSPACES_ROOT"]
-        host_logs_root = app.config.get("HOST_LOGS_ROOT") or os.path.join(os.path.dirname(app.config["HOST_WORKSPACES_ROOT"]), "logs")
-        host_tools_root = app.config["HOST_TOOLS_ROOT"]
         # 注意：control 自己跑在容器里，创建目录/改权限必须用**容器内路径**（/workspaces、/logs）；
-        # host_* 只是传给 Docker 当 bind source 的宿主机路径，拿它做 os.makedirs 会写进 control
-        # 自己文件系统里一个叫 "C:" 的假目录（踩过）。目录必须是 777，否则容器里 agent(501) 写不进去，
-        # 建卡后的规则下发会 Permission denied，卡片一出生就"失联"。
+        # host_* 只是传给 Docker 当 bind source 的宿主机路径。目录必须是 777。
         _prepare_workspace_dirs(container_name)
-        # 每张卡片自己的注入文件（核心目标）——默认空文件
-        ensure_agent_profile(container_name, host_port, agent_type)
-        if agent_type in ("claude", "ollama"):
-            log_bind = "/home/agent/.claude/workspace/project/logs"
-        else:
-            log_bind = "/home/agent/.openclaw/workspace/project/logs"
-        volumes = {
-            f"{host_config_root}/{spec['config_subdir']}": {"bind": "/agent-config", "mode": "ro"},
-            f"{host_workspaces_root}/{container_name}": {"bind": "/home/agent/.claude/workspace/project", "mode": "rw"},
-            f"{host_workspaces_root}/{container_name}/sessions": {"bind": "/home/agent/.claude/projects", "mode": "rw"},
-            f"{host_logs_root}/{container_name}": {"bind": log_bind, "mode": "rw"},
-            f"{host_config_root}/rules": {"bind": "/home/agent/.claude/workspace/config-rules", "mode": "ro"},
-            f"{host_tools_root}": {"bind": project_path_for_agent_type(agent_type) + "/tools", "mode": "ro"},
-            **_registry_volume(),
-        }
+        ensure_agent_profile(container_name, host_port, params["type"])
+        volumes = _build_runtime_volumes(container_name, params, spec)
         log_config = LogConfig(type=LogConfig.types.JSON, config={"max-size": "500m", "max-file": "2"})
-
-        env_vars = {"TZ": "Asia/Shanghai"}  # 卡片内 date / 应用日志统一北京时间（镜像默认 UTC）
-        if agent_type in ("claude", "ollama"):
-            # 读取 claude 的 settings.json，把 env 字段注入到容器环境变量中
-            # 注意：使用 CONFIG_ROOT (= /config) 因为这是容器内的挂载路径
-            config_root = app.config["CONFIG_ROOT"]
-            settings_path = os.path.join(config_root, spec["config_subdir"], "settings.json")
-            if os.path.exists(settings_path):
-                try:
-                    import json
-                    with open(settings_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                        if "env" in data and isinstance(data["env"], dict):
-                            for k, v in data["env"].items():
-                                env_vars[k] = str(v)
-                except Exception:
-                    pass
-            # 也读取 config.json，提取 ANTHROPIC_AUTH_TOKEN（新版 Claude Code 使用）
-            config_path = os.path.join(config_root, spec["config_subdir"], "config.json")
-            if os.path.exists(config_path):
-                try:
-                    import json
-                    with open(config_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                        providers = (((data.get("claude") or {}).get("providers") or {}).values())
-                        for provider in providers:
-                            env_cfg = ((provider or {}).get("settingsConfig") or {}).get("env") or {}
-                            auth_token = env_cfg.get("ANTHROPIC_AUTH_TOKEN")
-                            if auth_token:
-                                env_vars["ANTHROPIC_AUTH_TOKEN"] = str(auth_token)
-                                break
-                except Exception:
-                    pass
-            # 思考档位只走 settings.json：容器启动时从 /agent-config 复制，
-            # 注入进程 env 会把档位冻住（env 优先于 settings），重启也换不了档。
-            env_vars.pop(THINKING_LEVEL_ENV, None)
-            env_vars.pop("CLAUDE_CODE_EFFORT_LEVELS", None)
-        elif agent_type == "openclaw@2026.2.9":
-            # 读取 openclaw.json，提取 auth token 注入到环境变量中
-            config_root = app.config["CONFIG_ROOT"]
-            openclaw_path = os.path.join(config_root, spec["config_subdir"], "openclaw.json")
-            if os.path.exists(openclaw_path):
-                try:
-                    import json
-                    with open(openclaw_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                        token = data.get("gateway", {}).get("auth", {}).get("token")
-                        if token:
-                            env_vars["OPENCLAW_GATEWAY_TOKEN"] = str(token)
-                except Exception:
-                    pass
-            env_vars["OPENCLAW_GATEWAY_HOST"] = "172.30.0.10"
-            env_vars["OPENCLAW_GATEWAY_PORT"] = "18790"
-
-        # SessionEnd 钩子需要正确的容器名，Docker 默认 HOSTNAME 是容器 ID
-        env_vars["HOSTNAME"] = container_name
+        env_vars = _build_runtime_env(container_name, params, spec)
 
         # 读取额外的端口映射
         port_map = {f"{SERVICE_PORT}/tcp": host_port}
@@ -1231,7 +1541,7 @@ def create_app(docker_client=None):
                 port_map[f"{parts[0]}/tcp"] = int(parts[1])
 
         container = docker_client_or_default().containers.run(
-            spec["image"],
+            params["image"],
             name=container_name,
             detach=True,
             tty=True,
@@ -1246,112 +1556,89 @@ def create_app(docker_client=None):
             network="hermit-claw_openclaw-network",
             extra_hosts=["host.docker.internal:host-gateway"],
             shm_size="8g",
+            # R33/R34：CPU 百分比 -> NanoCpus（80% = 0.8 core = 800000000）
+            nano_cpus=int(params["cpu_percent"]) * 10_000_000,
             device_requests=[docker.types.DeviceRequest(count=-1, capabilities=[["gpu"]])],
         )
-        _d("create", f"container.run() done, id={container.id}")
-
-# 2026-10-28：建卡不再发初始消息（规范/目标改为每轮消息后缀，见 run_claude.js）
+        _write_container_params(container_name, params)
+        _sync_hls_state(container_name, params["hls_enabled"])
+        _d("create", f"container.run() done, id={container.id} cpu={params['cpu_percent']}%")
 
         result = {
             "container_name": container.name,
-            "agent_type": agent_type,
+            "agent_type": params["type"],
             "host_port": host_port,
             "service_port": SERVICE_PORT,
+            "cpu_percent": params["cpu_percent"],
+            "hls_enabled": params["hls_enabled"],
+            "params": params,
             "created_at": now_iso(),
         }
         _d("create", f"RETURN: {result}")
         return result
 
-    def recreate_agent(container_name):
+    def recreate_agent(container_name, body=None):
+        """R34：用同一套参数模型重建；body 为空时沿用 container.json / 现有 env。"""
         container = docker_client_or_default().containers.get(container_name)
-        labels = ((getattr(container, "attrs", {}) or {}).get("Config", {}) or {}).get("Labels", {}) or (getattr(container, "labels", {}) or {})
-        agent_type = labels.get("hermit.agent_type") or ""
-        if agent_type not in AGENT_SPECS:
+        existing = _params_from_container(container)
+        params = _normalize_container_params(body or {}, existing=existing)
+        if params["type"] not in AGENT_SPECS:
             raise ValueError("Unsupported agent type")
-        host_port = container_host_port(container)
-        if host_port is None:
+        spec = AGENT_SPECS[params["type"]]
+        old_host_port = container_host_port(container)
+        if old_host_port is None:
             raise RuntimeError("Missing port binding")
-        spec = AGENT_SPECS[agent_type]
-        host_config_root = app.config["HOST_CONFIG_ROOT"]
-        host_workspaces_root = app.config["HOST_WORKSPACES_ROOT"]
-        host_logs_root = app.config.get("HOST_LOGS_ROOT") or os.path.join(os.path.dirname(host_workspaces_root), "logs")
-        host_tools_root = app.config["HOST_TOOLS_ROOT"]
-        # 同 create_agent：目录准备用容器内路径 + 777（见 _prepare_workspace_dirs 的说明）
+        host_port = params.get("host_port") or old_host_port
+        if host_port != old_host_port:
+            for c in display_containers():
+                if c.name != container_name and container_host_port(c) == host_port:
+                    raise ValueError(f"宿主端口 {host_port} 已被 {c.name} 占用")
+        params["host_port"] = host_port
+        params["name"] = params["name"]
+
+        # 可选代码分支：只在明确填写且与当前记录不同时切换；失败则保留旧容器不动。
+        if params.get("branch") and params["branch"] != existing.get("branch"):
+            project = project_path_for_agent_type(params["type"])
+            result = container.exec_run(
+                ["git", "-C", project, "checkout", params["branch"]],
+                user=AGENT_RUNTIME_USER,
+            )
+            output = (result.output or b"").decode("utf-8", "replace").strip()
+            if getattr(result, "exit_code", 1) != 0:
+                raise ValueError(f"git checkout {params['branch']} 失败：{output or 'unknown error'}")
+
         _prepare_workspace_dirs(container_name)
-        # 每张卡片自己的注入文件（核心目标）——重建时也要保证存在（不覆盖已有内容）
-        ensure_agent_profile(container_name, host_port, agent_type)
-        if agent_type in ("claude", "ollama"):
-            log_bind = "/home/agent/.claude/workspace/project/logs"
-        else:
-            log_bind = "/home/agent/.openclaw/workspace/project/logs"
-        volumes = {
-            f"{host_config_root}/{spec['config_subdir']}": {"bind": "/agent-config", "mode": "ro"},
-            f"{host_workspaces_root}/{container_name}": {"bind": "/home/agent/.claude/workspace/project", "mode": "rw"},
-            f"{host_workspaces_root}/{container_name}/sessions": {"bind": "/home/agent/.claude/projects", "mode": "rw"},
-            f"{host_logs_root}/{container_name}": {"bind": log_bind, "mode": "rw"},
-            f"{host_config_root}/rules": {"bind": "/home/agent/.claude/workspace/config-rules", "mode": "ro"},
-            f"{host_tools_root}": {"bind": project_path_for_agent_type(agent_type) + "/tools", "mode": "ro"},
-            **_registry_volume(),
-        }
+        ensure_agent_profile(container_name, host_port, params["type"])
+        volumes = _build_runtime_volumes(container_name, params, spec)
         log_config = LogConfig(type=LogConfig.types.JSON, config={"max-size": "500m", "max-file": "2"})
+        env_vars = _build_runtime_env(container_name, params, spec)
         container.remove(force=True)
 
         try:
-            docker_client_or_default().images.pull(spec["image"])
+            docker_client_or_default().images.pull(params["image"])
         except Exception:
             pass
 
-        env_vars = {"TZ": "Asia/Shanghai"}  # 卡片内 date / 应用日志统一北京时间（镜像默认 UTC）
-        if agent_type in ("claude", "ollama"):
-            # 读取 claude 的 settings.json，把 env 字段注入到容器环境变量中
-            # 注意：使用 CONFIG_ROOT (= /config) 因为这是容器内的挂载路径
-            config_root = app.config["CONFIG_ROOT"]
-            settings_path = os.path.join(config_root, spec["config_subdir"], "settings.json")
-            if os.path.exists(settings_path):
-                try:
-                    import json
-                    with open(settings_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                        if "env" in data and isinstance(data["env"], dict):
-                            for k, v in data["env"].items():
-                                env_vars[k] = str(v)
-                except Exception:
-                    pass
-            # 也读取 config.json，提取 ANTHROPIC_AUTH_TOKEN（新版 Claude Code 使用）
-            config_path = os.path.join(config_root, spec["config_subdir"], "config.json")
-            if os.path.exists(config_path):
-                try:
-                    import json
-                    with open(config_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                        providers = (((data.get("claude") or {}).get("providers") or {}).values())
-                        for provider in providers:
-                            env_cfg = ((provider or {}).get("settingsConfig") or {}).get("env") or {}
-                            auth_token = env_cfg.get("ANTHROPIC_AUTH_TOKEN")
-                            if auth_token:
-                                env_vars["ANTHROPIC_AUTH_TOKEN"] = str(auth_token)
-                                break
-                except Exception:
-                    pass
-
-        # 同上：思考档位不注入进程 env，交给容器启动时从 /agent-config 复制的 settings.json
-        env_vars.pop(THINKING_LEVEL_ENV, None)
-        env_vars.pop("CLAUDE_CODE_EFFORT_LEVELS", None)
-
+        labels = {
+            MANAGED_LABEL_KEY: MANAGED_LABEL_VALUE,
+            "hermit.agent_type": params["type"],
+            "hermit.host_port": str(host_port),
+            "hermit.service_port": str(SERVICE_PORT),
+            "hermit.params_version": str(CONTAINER_PARAM_SCHEMA_VERSION),
+            "hermit.cpu_percent": str(params["cpu_percent"]),
+            "hermit.image": params["image"],
+            "hermit.branch": params["branch"],
+            "hermit.hls_enabled": "1" if params["hls_enabled"] else "0",
+        }
         new_container = docker_client_or_default().containers.run(
-            spec["image"],
+            params["image"],
             name=container_name,
             detach=True,
             tty=True,
             stdin_open=True,
             user=AGENT_RUNTIME_USER,
             environment=env_vars,
-            labels={
-                MANAGED_LABEL_KEY: MANAGED_LABEL_VALUE,
-                "hermit.agent_type": agent_type,
-                "hermit.host_port": str(host_port),
-                "hermit.service_port": str(SERVICE_PORT),
-            },
+            labels=labels,
             ports={f"{SERVICE_PORT}/tcp": host_port, **{p.split(":")[0]+"/tcp": int(p.split(":")[1]) for p in _read_port_config(container_name) if ":" in p}},
             volumes=volumes,
             restart_policy={"Name": "unless-stopped"},
@@ -1359,9 +1646,27 @@ def create_app(docker_client=None):
             network="hermit-claw_openclaw-network",
             extra_hosts=["host.docker.internal:host-gateway"],
             shm_size="8g",
+            nano_cpus=int(params["cpu_percent"]) * 10_000_000,
             device_requests=[docker.types.DeviceRequest(count=-1, capabilities=[["gpu"]])],
         )
-        return {"container_name": new_container.name, "agent_type": agent_type, "host_port": host_port, "ssh_port": host_port - 10000, "service_port": SERVICE_PORT, "recreated_at": now_iso()}
+        _write_container_params(container_name, params)
+        _sync_hls_state(container_name, params["hls_enabled"])
+        if host_port != old_host_port:
+            try:
+                frpc_sync(add_ports=[host_port], remove_ports=[old_host_port], reason=f"recreate:{container_name}")
+            except Exception as e:
+                _d("recreate", f"frpc_sync failed {container_name}: {e}")
+        return {
+            "container_name": new_container.name,
+            "agent_type": params["type"],
+            "host_port": host_port,
+            "ssh_port": host_port - 10000,
+            "service_port": SERVICE_PORT,
+            "cpu_percent": params["cpu_percent"],
+            "hls_enabled": params["hls_enabled"],
+            "params": params,
+            "recreated_at": now_iso(),
+        }
 
     def fork_agent(container_name, fork_name=None):
         import shutil, traceback
@@ -1466,6 +1771,17 @@ def create_app(docker_client=None):
             "today_cost": (usage or {}).get("cost"),
             "today_usage": usage,
         }
+        try:
+            p = _params_from_container(container)
+            item.update({
+                "params_version": p.get("schema_version"),
+                "cpu_percent": p.get("cpu_percent"),
+                "hls_enabled": p.get("hls_enabled"),
+                "image": p.get("image"),
+                "branch": p.get("branch"),
+            })
+        except Exception:
+            pass
         return item
 
     @app.get("/api/agents/<path:name>/ssh-info")
@@ -1773,6 +2089,23 @@ def create_app(docker_client=None):
     @app.get("/api/agent-types")
     def api_agent_types():
         return jsonify({"items": [{"value": k, "label": k} for k in AGENT_SPECS]})
+
+    @app.get("/api/container-param-schema")
+    def api_container_param_schema():
+        """R34：harness/hermit 对照同一套字段/默认值/校验的机器可读版本。"""
+        return jsonify(CONTAINER_PARAM_SCHEMA)
+
+    @app.get("/api/agents/<path:name>/params")
+    def api_agent_params(name):
+        try:
+            container = _require_managed(name)
+        except PermissionError as e:
+            return jsonify({"error": str(e)}), 403
+        except docker.errors.NotFound:
+            return jsonify({"error": "Container not found"}), 404
+        return jsonify({"ok": True, "container_name": name,
+                        "schema_version": CONTAINER_PARAM_SCHEMA_VERSION,
+                        "params": _params_from_container(container)})
 
     @app.post("/api/claude-ask")
     def api_claude_ask():
@@ -2786,7 +3119,8 @@ def create_app(docker_client=None):
                 return jsonify({"error": "Only managed agents can be recreated"}), 400
             labels = ((container.attrs or {}).get("Config", {}) or {}).get("Labels", {}) or {}
             agent_type = labels.get("hermit.agent_type", "")
-            payload = recreate_agent(name)
+            body = request.get_json(silent=True) or {}
+            payload = recreate_agent(name, body=body.get("params") if isinstance(body.get("params"), dict) else body)
             add_frpc_rule(payload["host_port"])
             import time
             time.sleep(8)
@@ -3411,6 +3745,21 @@ def create_app(docker_client=None):
       .task-actions {{ display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
       .task-actions button {{ padding: 5px 14px; }}
       .task-hint {{ font-size: 11px; color: var(--muted); }}
+      .param-grid {{
+        display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px 14px; overflow: auto; padding: 2px 0;
+      }}
+      .param-field {{ display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }}
+      .param-field.wide {{ grid-column: 1 / -1; }}
+      .param-field input[type=text], .param-field input[type=number], .param-field select,
+      .param-field textarea {{
+        background: #101024; color: #e6e6e6; border: 1px solid rgba(255,255,255,0.18);
+        border-radius: 6px; padding: 7px 9px; font-size: 12px; font-family: inherit;
+      }}
+      .param-field textarea {{ min-height: 64px; resize: vertical; font-family: Menlo, Monaco, "Courier New", monospace; }}
+      .param-field .hint {{ color: #8b93a7; font-size: 10px; line-height: 1.4; }}
+      .param-check {{ flex-direction: row; align-items: center; gap: 8px; color: var(--text); }}
+      .param-check input {{ width: 16px; height: 16px; }}
       .cmd-bar .img-preview {{
         width: 56px; height: 56px; object-fit: cover; border-radius: 6px;
         border: 1px solid rgba(58,227,116,0.6); cursor: pointer;
@@ -3471,24 +3820,61 @@ def create_app(docker_client=None):
             <span id="thinkingHint" style="font-size:11px;opacity:.7;white-space:nowrap;"></span>
           </div>
           <span style="flex:1;"></span>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <input id="claudeQuery" placeholder="问个问题..." style="padding:6px 12px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.2);border-radius:4px;color:#fff;width:150px;" />
-            <button id="claudeAsk" style="padding:6px 12px;background:#3AE374;color:#000;border:none;border-radius:4px;cursor:pointer;font-weight:600;">询问</button>
-          </div>
+          <button id="createBtn" style="padding:6px 14px;background:#3AE374;color:#000;border:none;border-radius:4px;cursor:pointer;font-weight:600;">新建容器</button>
         </div>
-        <div class="sub">创建类型：claude / openclaw@2026.2.9；端口从 19081 递增，容器名格式：端口号-容器名称。</div>
+        <div class="sub">新建 / 重建共用同一套参数：名称、镜像/分支、端口、挂载、CPU 限制、环境变量、HLS。容器名格式：端口号-名称。</div>
         <div class="panel">
           <div class="row">
-            <select id="agentType"></select>
-            <input id="agentName" placeholder="输入容器名称（例如 writer）" />
-            <button id="createBtn">一键创建</button>
-            <span class="small" id="notice"></span>
+            <span class="small" id="notice">R34 参数模型 v1 · CPU 默认 80% · HLS 默认全量</span>
           </div>
         </div>
       </div>
     </header>
     <main class="wrap">
       <div id="cards" class="grid"></div>
+      <div id="container-modal" class="task-modal">
+        <div class="task-dialog" style="max-width:780px;">
+          <div class="task-head">
+            <span id="param-title">新建容器</span>
+            <span class="task-status" id="param-status"></span>
+          </div>
+          <div class="param-grid">
+            <label class="param-field">名称
+              <input id="paramName" type="text" placeholder="例如 writer（必填）" autocomplete="off">
+            </label>
+            <label class="param-field">类型 / 镜像
+              <select id="paramType"></select>
+              <input id="paramImage" type="text" placeholder="留空=按类型；可填 image:tag">
+            </label>
+            <label class="param-field">代码分支
+              <input id="paramBranch" type="text" placeholder="留空=不改；重建时 git checkout">
+              <span class="hint">只在重建时切换；失败会保留旧容器不动。</span>
+            </label>
+            <label class="param-field">端口
+              <input id="paramPort" type="number" min="19081" max="19999" placeholder="留空=自动 19081+">
+            </label>
+            <label class="param-field">CPU 限制（%）
+              <input id="paramCpu" type="number" min="0" max="100" value="80">
+              <span class="hint">80 = NanoCpus 0.8 core；0 = 不限制；容器级硬限制。</span>
+            </label>
+            <label class="param-field param-check wide"><span style="white-space:nowrap;color:var(--text);">HLS 全量</span>
+              <input id="paramHls" type="checkbox" checked>
+              <span class="hint">写入 HLS_CRON_ENABLED=1 与 logs/hls_cron.json。</span>
+            </label>
+            <label class="param-field wide">挂载（每行 host:container[:ro|rw]）
+              <textarea id="paramMounts" spellcheck="false" placeholder="C:\\data:/data:ro"></textarea>
+            </label>
+            <label class="param-field wide">环境变量（每行 KEY=VALUE）
+              <textarea id="paramEnv" spellcheck="false" placeholder="FOO=bar"></textarea>
+            </label>
+          </div>
+          <div class="task-actions">
+            <button id="param-submit" style="background:#3AE374;color:#000;">创建</button>
+            <button id="param-close">取消</button>
+            <span class="task-hint">harness / hermit 同一套字段与校验 · v1</span>
+          </div>
+        </div>
+      </div>
       <div id="task-modal" class="task-modal">
         <div class="task-dialog">
           <div class="task-head">
@@ -3506,41 +3892,106 @@ def create_app(docker_client=None):
     </main>
     <script>
       const cards = document.getElementById("cards");
-      const agentType = document.getElementById("agentType");
-      const agentName = document.getElementById("agentName");
+      const paramType = document.getElementById("paramType");
       const createBtn = document.getElementById("createBtn");
       const notice = document.getElementById("notice");
-      const claudeQuery = document.getElementById("claudeQuery");
-      const claudeAsk = document.getElementById("claudeAsk");
       const tail = 20;
 
-      claudeAsk.onclick = async () => {{
-        const q = claudeQuery.value.trim();
-        if (!q) return;
-        claudeAsk.disabled = true;
-        claudeAsk.textContent = "处理中...";
+      const paramModal = document.getElementById("container-modal");
+      const paramTitle = document.getElementById("param-title");
+      const paramStatus = document.getElementById("param-status");
+      const paramName = document.getElementById("paramName");
+      const paramImage = document.getElementById("paramImage");
+      const paramBranch = document.getElementById("paramBranch");
+      const paramPort = document.getElementById("paramPort");
+      const paramCpu = document.getElementById("paramCpu");
+      const paramHls = document.getElementById("paramHls");
+      const paramMounts = document.getElementById("paramMounts");
+      const paramEnv = document.getElementById("paramEnv");
+      const paramSubmit = document.getElementById("param-submit");
+      let paramEditing = null;
+
+      function paramsFromData(p) {{
+        paramName.value = p.name || "";
+        paramType.value = p.type || (paramType.options[0] && paramType.options[0].value) || "";
+        paramImage.value = p.image || "";
+        paramBranch.value = p.branch || "";
+        paramPort.value = p.host_port || "";
+        paramCpu.value = (p.cpu_percent === undefined || p.cpu_percent === null) ? 80 : p.cpu_percent;
+        paramHls.checked = p.hls_enabled !== false;
+        paramMounts.value = (p.mounts || []).map((m) => m.source + ":" + m.target + ":" + (m.mode || "rw")).join(String.fromCharCode(10));
+        const env = p.env || {{}};
+        paramEnv.value = Object.keys(env).map((k) => k + "=" + env[k]).join(String.fromCharCode(10));
+      }}
+
+      async function openParams(name) {{
+        paramEditing = name || null;
+        paramTitle.textContent = name ? ("重建容器 · " + name) : "新建容器";
+        paramSubmit.textContent = name ? "应用参数并重建" : "创建";
+        paramStatus.textContent = name ? "读取当前参数…" : "R34 参数模型 v1";
+        paramsFromData({{ cpu_percent: 80, hls_enabled: true }});
+        paramModal.style.display = "flex";
+        if (!name) return;
         try {{
-          const res = await fetch("/api/claude-ask", {{
+          const r = await fetch(`/api/agents/${{encodeURIComponent(name)}}/params`, {{ cache: "no-store" }});
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.error || `HTTP ${{r.status}}`);
+          paramsFromData(d.params || {{}});
+          paramStatus.textContent = "参数模型 v" + (d.schema_version || 1);
+        }} catch (e) {{
+          paramStatus.textContent = "读取失败：" + e.message;
+        }}
+      }}
+
+      function closeParams() {{
+        paramModal.style.display = "none";
+        paramEditing = null;
+      }}
+
+      function collectParams() {{
+        const portText = paramPort.value.trim();
+        return {{
+          type: paramType.value,
+          name: paramName.value.trim(),
+          image: paramImage.value.trim(),
+          branch: paramBranch.value.trim(),
+          host_port: portText ? Number(portText) : null,
+          cpu_percent: Number(paramCpu.value || 80),
+          hls_enabled: !!paramHls.checked,
+          mounts: paramMounts.value,
+          env: paramEnv.value,
+        }};
+      }}
+
+      paramSubmit.onclick = async () => {{
+        const payload = collectParams();
+        if (!payload.name) {{ paramStatus.textContent = "名称不能为空"; return; }}
+        paramSubmit.disabled = true;
+        paramStatus.textContent = paramEditing ? "重建中（会先切换分支，再删旧容器）…" : "创建中…";
+        try {{
+          const url = paramEditing
+            ? `/api/agents/${{encodeURIComponent(paramEditing)}}/recreate`
+            : "/api/agents";
+          const r = await fetch(url, {{
             method: "POST",
             headers: {{ "Content-Type": "application/json" }},
-            body: JSON.stringify({{ message: q }}),
+            body: JSON.stringify(payload),
           }});
-          const data = await res.json();
-          if (data.error) {{
-            showModal("错误", data.error);
-          }} else {{
-            showModal("HARNESS 回答", data.response);
-          }}
-        }} catch(e) {{
-          showModal("请求失败", e.message);
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.error || `HTTP ${{r.status}}`);
+          paramStatus.textContent = "完成：" + (d.container_name || "");
+          closeParams();
+          notice.textContent = (paramEditing ? "已重建 " : "已创建 ") + (d.container_name || "");
+          await refreshCards();
+        }} catch (e) {{
+          paramStatus.textContent = "失败：" + e.message;
         }} finally {{
-          claudeAsk.disabled = false;
-          claudeAsk.textContent = "询问";
+          paramSubmit.disabled = false;
         }}
       }};
-      claudeQuery.onkeydown = (e) => {{
-        if (e.key === "Enter") claudeAsk.click();
-      }};
+
+      document.getElementById("param-close").onclick = closeParams;
+      paramModal.addEventListener("click", (e) => {{ if (e.target === paramModal) closeParams(); }});
 
       function showModal(title, content) {{
         const overlay = document.createElement("div");
@@ -3577,12 +4028,12 @@ def create_app(docker_client=None):
       async function loadTypes() {{
         const res = await fetch("/api/agent-types", {{ cache: "no-store" }});
         const data = await res.json();
-        agentType.innerHTML = "";
+        paramType.innerHTML = "";
         for (const item of data.items || []) {{
           const op = document.createElement("option");
           op.value = item.value;
           op.textContent = item.label;
-          agentType.appendChild(op);
+          paramType.appendChild(op);
         }}
       }}
 
@@ -3694,7 +4145,7 @@ def create_app(docker_client=None):
                     </select>
                   </div>
                 </div>
-                <div class="meta">${{item.agent_type}} · ${{item.host_port}}:{SERVICE_PORT} · SSH:${{item.ssh_port}}<span class="cost-slot">${{badgeHtml(item)}}</span></div>
+                <div class="meta">${{item.agent_type}} · ${{item.host_port}}:{SERVICE_PORT} · CPU ${{item.cpu_percent ? item.cpu_percent + '%' : '未限制'}} · HLS ${{item.hls_enabled ? '全量' : '关'}} · SSH:${{item.ssh_port}}<span class="cost-slot">${{badgeHtml(item)}}</span></div>
               </div>
             </div>
             <div class="meta ${{stCls}}" data-status="${{item.status}}" data-port="${{item.host_port}}" style="display:flex;align-items:center;gap:6px;">
@@ -3708,7 +4159,7 @@ def create_app(docker_client=None):
             <button data-action="switch-model" title="查看这张卡片当前用的模型（模型由 harness-llm-gateway 统一出口，点左上角 HARNESS 标题可切换）">查看模型</button>
             <button data-action="refresh">刷新日志</button>
             <button data-action="download">下载日志</button>
-            <button data-action="recreate">重建</button>
+            <button data-action="recreate" title="打开统一参数卡片，编辑后重建">编辑/重建</button>
             <button data-action="cleanup-context">清理上下文</button>
             <button class="register-btn" data-action="register" data-registered="${{item.registered ? '1' : '0'}}">${{item.registered ? '已注册' : '注册'}}</button>
             <button class="port-btn" data-action="port" data-ports="${{(item.ports || []).join('\\n')}}">端口</button>
@@ -3803,14 +4254,7 @@ def create_app(docker_client=None):
         }};
         div.querySelector('button[data-action="recreate"]').onclick = async () => {{
           if (!managed) return;
-          const r = await fetch(`/api/agents/${{encodeURIComponent(item.container_name)}}/recreate`, {{ method: "POST" }});
-          const d = await r.json();
-          if (!r.ok) {{
-            logBox.textContent += `\\nERROR: ${{d.error || `HTTP ${{r.status}}`}}\\n`;
-            return;
-          }}
-          logBox.textContent += `\\n(recreated) ${{d.container_name}}\\n`;
-          await refreshCards();
+          await openParams(item.container_name);
         }};
         div.querySelector('button[data-action="switch-model"]').onclick = async (e) => {{
           e.stopPropagation();
@@ -4354,24 +4798,7 @@ def create_app(docker_client=None):
       }}
 
       createBtn.onclick = async () => {{
-        notice.textContent = "创建中...";
-        const payload = {{
-          type: agentType.value,
-          name: agentName.value,
-        }};
-        const res = await fetch("/api/agents", {{
-          method: "POST",
-          headers: {{ "Content-Type": "application/json" }},
-          body: JSON.stringify(payload),
-        }});
-        const data = await res.json();
-        if (!res.ok) {{
-          notice.textContent = data.error || `HTTP ${{res.status}}`;
-          return;
-        }}
-        notice.textContent = `已创建 ${{data.container_name}}`;
-        agentName.value = "";
-        await refreshCards();
+        await openParams(null);
       }};
 
       // 思考程度：高 / 中 / 低（写配置，不重启；卡片重启后生效）
