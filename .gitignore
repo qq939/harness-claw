@@ -2,6 +2,11 @@
 .venv/
 .backup/
 .memory/
+MEMORY.md
+test_*
+.source/
+.ssh/
+.tools/
 venv/
 node_modules/
 uploads/
