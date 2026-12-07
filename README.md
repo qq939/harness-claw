@@ -192,9 +192,11 @@ profile 字段（`api_key` 是真 key 或假 token，本表不写值）：
 - `reasoning_content` 默认不拼进 `content`；需要思考块时请求带 `thinking:{"type":"enabled"}`，
   或在 19117 面板打开 `include_thinking`。
 
-- **多模型**：19117 现在支持按请求的 `model` 字段切换模型，`GET /v1/models` 返回 25 个可用模型
-  （Hy4 / Hy4 Flash 免费 / MiniMax-M4 / GLM-5.4 / DeepSeek-V4.1-Flash / Kimi-K3 等）；
-  不在列表里的 model（如 Claude Code 固定发的 `claude-sonnet-4-5`）会回退到面板里选的默认模型。
+- **模型 ID 固定为 `hy4flash-free`**：对外只暴露这一个 ID，真正打到哪个模型由 19117 面板
+  「供应商」页点选决定（Hy4 / MiniMax-M4 / GLM-5.4 / DeepSeek-V4.1 / Kimi-K3 等 25 个可选）。
+  `GET /v1/models` 也只返回这一条（附 `actual_model` 说明当前实际模型）；
+  请求带其它不认识的 model（如 Claude Code 固定发的 `claude-sonnet-4-5`）同样回退到面板选中的模型。
+  在面板换模型不影响任何已接入客户端，下次请求即生效。
 
 直接接入（不走网关）时统一用：
 
@@ -202,15 +204,15 @@ profile 字段（`api_key` 是真 key 或假 token，本表不写值）：
 Base URL   http://dimond.top:19117
 OpenAI     POST /v1/chat/completions
 Anthropic  POST /v1/messages
-模型列表   GET  /v1/models
+模型 ID    hy4flash-free（固定；实际模型在 19117 面板选）
 调用 token agent（x-api-key / Bearer / ?token）
 实时指标   GET  /api/events (SSE)
 ```
 
 注意：经 `harness-llm-gateway` 时，网关会把请求里的 `model` 改写成当前 profile 的 `model`，
-所以“一个地址、任意模型”只对**直连 19117** 生效；走网关要换模型就切 profile。
+绕过了 19117 的别名转接；这是网关层的既有行为。
 
-结论：hy4 可以作为卡片的 Claude Code 出口（经网关切换 profile 即可）；实际工具调用效果取决于
+结论：hy4 可以作为卡片的 Claude Code 出口（模型由 19117 面板统一决定）；实际工具调用效果取决于
 所选模型自身能力。上游 WorkBuddy token 约 30 天过期，到期需在 19117 面板重新抓取。
 
 ### 2.7 安全提醒
