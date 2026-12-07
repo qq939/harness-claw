@@ -1,5 +1,6 @@
 .trae/
 .venv/
+.backup/
 venv/
 node_modules/
 uploads/
