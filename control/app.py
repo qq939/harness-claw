@@ -1131,6 +1131,61 @@ def create_app(docker_client=None):
             _d("scp", f"ERROR: {e}")
             print(f"[scp] ERROR: {e}", flush=True, file=sys.stderr)
 
+    def git_init_repo(container_name, project_path):
+        """建卡强制步骤：把项目目录初始化成 agent 用户可用的 git 仓库。
+
+        按 GIT_INIT_MESSAGE / systemreadme 第四节执行；只做仓库初始化，
+        不绑定远程、不改项目功能代码。两个实现细节：
+
+        1) 必须先 `git init` 再 `git config --local`：非仓库目录下直接 git config
+           会报 `fatal: not in a git directory`，原消息里 2→3 的顺序跑不通。
+        2) 用 docker exec -u agent 执行，保证 .git 属主是 agent(uid 501)；
+           否则 agent 日后 plain git 会撞上 dubious ownership（面板用
+           `git -c safe.directory=*` 掩盖了这个坑）。
+        """
+        container = docker_client_or_default().containers.get(container_name)
+        script = r'''set -eu
+cd __PROJECT__
+mkdir -p logs
+if [ ! -d .git ]; then
+  git init -q
+fi
+git config --local user.name "harness-agent"
+git config --local user.email "agent@harness.local"
+for entry in "logs/" "node_modules/" ".DS_Store" "__pycache__/" "*.log" ".env" "uploads/" "dist/" "build/" "config/container.json"; do
+  grep -qxF "$entry" .gitignore 2>/dev/null || printf '%s\n' "$entry" >> .gitignore
+done
+# 幂等：只有还没有 HEAD（首次建仓）时才做 Initial commit，避免把后续改动误标成 Initial
+if ! git rev-parse --verify -q HEAD >/dev/null; then
+  # config/container.json 是 control 写的 root:600 元数据，已进 .gitignore；
+  # 仍兜底容忍个别不可读文件，只提交能暂存的内容。
+  git add -A || echo "WARN: git add 有部分文件失败，仅提交已暂存内容" >&2
+  if ! git diff --cached --quiet; then
+    git commit -q -m "Initial commit"
+  fi
+fi
+# 没有 HEAD 视为失败，必须让 control 记日志，不能静默当成建好了
+if ! git rev-parse --verify -q HEAD >/dev/null; then
+  echo "FATAL: 未能创建 Initial commit" >&2
+  exit 1
+fi
+short=$(git rev-parse --short HEAD)
+grep -qxF "$short Initial commit" logs/commit.txt 2>/dev/null || printf '%s Initial commit\n' "$short" >> logs/commit.txt
+{
+  echo "git log --oneline -1:"
+  git log --oneline -1
+  echo "git status --short:"
+  git status --short
+} > logs/git-init.txt
+cat logs/git-init.txt
+'''.replace("__PROJECT__", project_path)
+        result = container.exec_run(["/bin/sh", "-lc", script], user=AGENT_RUNTIME_USER)
+        output = (result.output or b"").decode("utf-8", errors="replace").strip()
+        if result.exit_code != 0:
+            raise RuntimeError(f"git init failed: {output}")
+        _d("git-init", f"{container_name}: {output}")
+        return output
+
     def find_next_port():
         used = {p for p in [container_host_port(c) for c in managed_containers()] if p is not None}
         for port in range(START_HOST_PORT, END_HOST_PORT + 1):
@@ -2193,6 +2248,14 @@ def create_app(docker_client=None):
                       flush=True, file=sys.stderr)
             except Exception:
                 log.exception(f"[create] async scp_rules_to_container({container_name}) failed")
+            # 建卡强制步骤：git 仓库初始化。即使 scp 失败也要尝试，做完整证据落 logs/git-init.txt。
+            try:
+                git_out = git_init_repo(container_name, project_path)
+                _d("create", f"async git init done: {container_name}: {git_out}")
+                print(f"[create] async git init {container_name} done:\n{git_out}",
+                      flush=True, file=sys.stderr)
+            except Exception:
+                log.exception(f"[create] async git_init_repo({container_name}) failed")
         except Exception:
             log.exception(f"[create] async provision crashed: {container_name}")
 
