@@ -1,12 +1,12 @@
 .trae/
 .venv/
-backup
-memory
+backup/
+memory/
 MEMORY.md
 test_*
-source
-ssh
-tools
+source/
+ssh/
+tools/
 venv/
 node_modules/
 uploads/
