@@ -183,13 +183,17 @@ profile 字段（`api_key` 是真 key 或假 token，本表不写值）：
 
 - 上游真 token（WorkBuddy 登录态 JWT）只在 19117 卡片内的 `proxy/config.json`（卡片仓库 `.gitignore`），
   网关 profile 里只放假 token `agent`，仓库里不出现任何真 key。
-- 19117 反代只转文本：`/v1/messages` 只取 `messages`/`system`/`max_tokens`，**不转发 `tools`**；
-- 流式 SSE 只发 `content_block_delta` + `message_stop`，缺 `message_start` / `content_block_start`，
-  Anthropic SDK / Claude Code 的流式解析会报事件顺序错误；
-- 非流式 `POST /v1/messages`（body 不带 `stream`）可用，`reasoning_content` 会被拼进 `content`。
+- 19117 反代已实现 Anthropic Messages 完整转换：请求侧转发 `tools` / `tool_choice` / `system` /
+  `image` / `tool_result`；上游 `tool_choice` 只接受字符串（`auto` / `none` / `required`），
+  客户端传对象形式会自动降级；响应侧 SSE 事件顺序完整：
+  `message_start → content_block_start → content_block_delta* → content_block_stop → message_delta → message_stop`。
+- 工具调用输出 `tool_use` 块 + `input_json_delta`，结束时 `stop_reason=tool_use`；
+  非流式 `POST /v1/messages` 同样返回完整 `content` 块（text / thinking / tool_use）。
+- `reasoning_content` 默认不拼进 `content`；需要思考块时请求带 `thinking:{"type":"enabled"}`，
+  或在 19117 面板打开 `include_thinking`。
 
-结论：hy4 目前适合「经网关做一次性非流式文本调用」，**暂不适合作卡片的 Claude Code 出口**
-（要当出口得先让 19117 反代补齐 SSE 事件顺序与 tools 透传）。
+结论：hy4 可以作为卡片的 Claude Code 出口（经网关切换 profile 即可）；实际工具调用效果取决于
+hy4flash-free 自身能力。上游 WorkBuddy token 约 30 天过期，到期需在 19117 面板重新抓取。
 
 ### 2.7 安全提醒
 
