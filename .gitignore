@@ -4,6 +4,7 @@ backup/
 memory/
 MEMORY.md
 test_*
+*backup*
 source/
 ssh/
 tools/
