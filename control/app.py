@@ -2165,6 +2165,37 @@ def create_app(docker_client=None):
         items = [format_item(c, tail) for c in display_containers()]
         return jsonify({"generated_at": now_iso(), "items": items})
 
+    def _provision_agent_async(container_name, host_port, agent_type):
+        """建卡后的两个「慢步骤」：frpc 端口规则 + 规则文件 scp，全部放到后台线程。
+
+        为什么要异步（2026-12-07）：这两步合计约 3 秒（frpc 要重启并等 start proxy success），
+        放在请求线程里时，公网/反向代理会先超时并回一张 HTML 错误页，前端 res.json() 于是报
+        `Unexpected token '<'`（其实卡片已经建好了）。现在 HTTP 201 立刻返回，慢步骤在
+        daemon 线程里继续跑；任何异常只写日志，绝不影响 HTTP 响应和已创建的卡片。
+        frpc 规则仍然会被写入并重启校验（只是晚几秒生效）。
+        """
+        project_path = ("/home/agent/.claude/workspace/project"
+                        if agent_type in ("claude", "ollama")
+                        else "/home/agent/.openclaw/workspace/project")
+        _d("create", f"async provision start: {container_name} port={host_port} project={project_path}")
+        try:
+            try:
+                res = add_frpc_rule(host_port)
+                _d("create", f"async frpc done: {host_port} -> {res}")
+                print(f"[create] async frpc rule {host_port} for {container_name}: {res}",
+                      flush=True, file=sys.stderr)
+            except Exception:
+                log.exception(f"[create] async add_frpc_rule({host_port}) for {container_name} failed")
+            try:
+                scp_rules_to_container(container_name, project_path)
+                _d("create", f"async scp done: {container_name}")
+                print(f"[create] async rules scp {container_name} -> {project_path} done",
+                      flush=True, file=sys.stderr)
+            except Exception:
+                log.exception(f"[create] async scp_rules_to_container({container_name}) failed")
+        except Exception:
+            log.exception(f"[create] async provision crashed: {container_name}")
+
     @app.post("/api/agents")
     def api_create_agent():
         body = request.get_json(silent=True) or {}
@@ -2172,12 +2203,6 @@ def create_app(docker_client=None):
         name = body.get("name") or ""
         try:
             payload = create_agent(agent_type, name, body)
-            add_frpc_rule(payload["host_port"])
-            if agent_type in ("claude", "ollama"):
-                scp_rules_to_container(payload["container_name"], "/home/agent/.claude/workspace/project")
-            else:
-                scp_rules_to_container(payload["container_name"], "/home/agent/.openclaw/workspace/project")
-            return jsonify(payload), 201
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
         except docker.errors.ImageNotFound:
@@ -2186,6 +2211,21 @@ def create_app(docker_client=None):
             return jsonify({"error": f"Docker API error: {str(e)}"}), 500
         except RuntimeError as e:
             return jsonify({"error": str(e)}), 409
+        except Exception as e:
+            log.exception("create_agent failed")
+            return jsonify({"error": f"create failed: {e}"}), 500
+        # 容器已就绪：立刻回 201（不要等 frpc/scp 的约 3 秒，否则公网反代会超时回 HTML）。
+        payload["provisioning"] = "async"
+        try:
+            threading.Thread(
+                target=_provision_agent_async,
+                args=(payload["container_name"], payload["host_port"], payload["agent_type"]),
+                name=f"provision-{payload['container_name']}",
+                daemon=True,
+            ).start()
+        except Exception:
+            log.exception(f"[create] failed to start async provision thread for {payload['container_name']}")
+        return jsonify(payload), 201
 
     def _require_managed(name):
         container = docker_client_or_default().containers.get(name)
@@ -4641,22 +4681,38 @@ def create_app(docker_client=None):
           cpu_cores: cores,
         }};
         notice.textContent = "创建中...";
+        createBtn.disabled = true;
+        const startedAt = performance.now();
         try {{
           const res = await fetch("/api/agents", {{
             method: "POST",
             headers: {{ "Content-Type": "application/json" }},
             body: JSON.stringify(payload),
           }});
-          const data = await res.json();
-          if (!res.ok) {{
-            notice.textContent = data.error || `HTTP ${{res.status}}`;
+          // 先拿文本再尝试解析：反代超时/网关报错会回一张 HTML 页面，
+          // 直接 res.json() 只会得到 "Unexpected token '<'"，看不出真实状态码和内容。
+          const raw = await res.text();
+          let data = null;
+          try {{
+            data = raw ? JSON.parse(raw) : null;
+          }} catch (err) {{
+            data = null;
+          }}
+          if (!res.ok || !data) {{
+            const snippet = (raw || "").replace(/\\s+/g, " ").trim().slice(0, 120);
+            notice.textContent = (data && data.error)
+              ? data.error
+              : `HTTP ${{res.status}} ${{res.url || "/api/agents"}} — ${{snippet || "(空响应)"}}`;
             return;
           }}
-          notice.textContent = `已创建 ${{data.container_name}}`;
+          const ms = Math.round(performance.now() - startedAt);
+          notice.textContent = `已创建 ${{data.container_name}}（${{ms}}ms，端口规则后台生效）`;
           agentName.value = "";
           await refreshCards();
         }} catch (e) {{
-          notice.textContent = "请求失败：" + e.message;
+          notice.textContent = "请求失败：" + (e && e.message ? e.message : e);
+        }} finally {{
+          createBtn.disabled = false;
         }}
       }};
 
