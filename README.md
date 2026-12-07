@@ -155,7 +155,43 @@ config.json.minimax          +  settings.json.minimax          → profile "mini
   原因：容器进程环境变量是**创建时**注入的，`docker restart` 不会重新注入。
 - 面板右上角的「思考 高/中/低」也是同一套机制：写配置 → 卡片重启后生效。
 
-### 2.6 安全提醒
+### 2.6 harness-llm-gateway 出口 profile（含 hy4）
+
+卡片不持 key：卡片里的 `ANTHROPIC_BASE_URL` 指向 `http://harness-llm-gateway:8080`，
+`ANTHROPIC_AUTH_TOKEN=agent`（假 token，只是网关的入口口令），真实 key 只在网关容器里。
+
+- 容器 `harness-llm-gateway`（compose 服务 `llm-gateway`）：只在 docker 内网可达，不发布端口。
+- 配置 `config/llm-gateway/providers.json`（宿主挂载进 `/config`，被 `.gitignore` 忽略，**不要提交**）。
+  **改完不用重启**：网关每次请求都重读该文件。
+- 查看/切换出口（面板 HARNESS 菜单调的就是这几个接口）：
+  `GET /health`、`GET /admin/profiles?token=agent`、`POST /admin/profile {"profile":"hy4"}`
+- 切换**立即生效且所有卡片跟随**；卡片请求里带的 model 会被改写成当前 profile 的 `model`。
+
+profile 字段（`api_key` 是真 key 或假 token，本表不写值）：
+
+| profile | base_url | model | 鉴权字段 |
+|---|---|---|---|
+| deepseek | https://api.deepseek.com/anthropic | deepseek-v4-flash | api_key |
+| deepseek-flash / default | https://api.deepseek.com/anthropic | deepseek-flash | api_key |
+| localqwen | http://host.docker.internal:8000 | qwen3.8-27b | api_key |
+| minimax / minimax-m2.7-highspeed / minimax-m3.1-flash | https://api.minimax.cn/anthropic | MiniMax-M3 / MiniMax-M2.7-highspeed / MiniMax-M3.1-Flash | api_key |
+| webqwen | http://dimond.top:21234 | qwen/qwen3.8-27b | api_key |
+| gemini | https://generativelanguage.googleapis.com/v1beta/openai | gemini-omni-1.2-flash | api_key |
+| hy4 | http://19117-hy4-reverse-proxy:8082 | hy4flash-free | api_key = `agent`（即 19117 的 caller token） |
+
+`hy4` 接的是卡片 `19117-hy4-reverse-proxy`（WorkBuddy Flash 反代），注意：
+
+- 上游真 token（WorkBuddy 登录态 JWT）只在 19117 卡片内的 `proxy/config.json`（卡片仓库 `.gitignore`），
+  网关 profile 里只放假 token `agent`，仓库里不出现任何真 key。
+- 19117 反代只转文本：`/v1/messages` 只取 `messages`/`system`/`max_tokens`，**不转发 `tools`**；
+- 流式 SSE 只发 `content_block_delta` + `message_stop`，缺 `message_start` / `content_block_start`，
+  Anthropic SDK / Claude Code 的流式解析会报事件顺序错误；
+- 非流式 `POST /v1/messages`（body 不带 `stream`）可用，`reasoning_content` 会被拼进 `content`。
+
+结论：hy4 目前适合「经网关做一次性非流式文本调用」，**暂不适合作卡片的 Claude Code 出口**
+（要当出口得先让 19117 反代补齐 SSE 事件顺序与 tools 透传）。
+
+### 2.7 安全提醒
 
 - `config/claude/config.json*` 与 `settings.json*` **已被 `.gitignore` 忽略**，不要把带真 key 的文件提交到仓库。
 - 仓库里只提供 `config/claude/examples/*.bak`（key 是假的）作为模板。
