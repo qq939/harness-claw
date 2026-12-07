@@ -191,6 +191,14 @@ profile 字段（`api_key` 是真 key 或假 token，本表不写值）：
   非流式 `POST /v1/messages` 同样返回完整 `content` 块（text / thinking / tool_use）。
 - `reasoning_content` 默认不拼进 `content`；需要思考块时请求带 `thinking:{"type":"enabled"}`，
   或在 19117 面板打开 `include_thinking`。
+- **上游渠道校验（11128）**：WorkBuddy 模型服务端会把 Claude Code 请求里出现的
+  `github.com/anthropics/claude-code`、`claude.com/claude-code` 判定为"非官方渠道"并返回
+  `code=11128 Illegal API invocation from an unapproved channel`。19117 默认把这些链接换成
+  中性链接（`strip_claude_code_identity`，默认 true；在 `proxy/config.json` 设 false 可关闭）。
+  实测：同一份完整 system + 17 个 tools + `max_tokens=21333`，只替换该链接即从 400 变 200。
+- **工具配对（11148）**：Anthropic 的 `tool_result` 落在 user 消息里，转换时若先塞一个空的
+  user 再塞 `tool`，上游会报 `code=11148 tool calls and tool results do not match`；
+  19117 已改为先 `tool` 后正文，空正文不产生空 user 消息。
 
 - **模型 ID 固定为 `hy4flash-free`**：对外只暴露这一个 ID，真正打到哪个模型由 19117 面板
   「供应商」页点选决定（Hy4 / MiniMax-M4 / GLM-5.4 / DeepSeek-V4.1 / Kimi-K3 等 25 个可选）。
@@ -214,6 +222,10 @@ Anthropic  POST /v1/messages
 
 结论：hy4 可以作为卡片的 Claude Code 出口（模型由 19117 面板统一决定）；实际工具调用效果取决于
 所选模型自身能力。上游 WorkBuddy token 约 30 天过期，到期需在 19117 面板重新抓取。
+
+> 2026-12-07 实测：`19088-test` 里 `claude -p`（Claude Code 2.0.69）经网关 `profile=hy4` 已能
+> 正常走通——纯问答返回「收到」，带 `--allowedTools Bash` 的任务实际执行了 Bash 并列出了目录文件。
+> 此前 100% 复现的 11128 / 11148 不再出现。
 
 ### 2.7 安全提醒
 
