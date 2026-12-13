@@ -43,6 +43,7 @@ private slots:
     void toggleForceFullscreen(bool checked);
     void onRendererChanged(int index);
     void enforceVideoWindowFullscreen(); // force borderless topmost fullscreen on the GStreamer video HWND
+    void latchFullscreenMonitor(void *hintMonitor = nullptr); // pick the ONE screen to fill (HMONITOR)
     void enterFullscreenMode();          // windowed: 5-click toggle -> stretched fullscreen
     void exitToWindowedMode();           // 5-click toggle / tray: restore a normal closable window
     void ensureVideoWindowResizable();   // windowed: keep caption + free resize borders
@@ -68,6 +69,7 @@ private:
     QProcess *m_beacon = nullptr;
     QProcess *m_mdns = nullptr;   // bundled Bonjour daemon (portable mode)
     QTimer *m_fullscreenTimer = nullptr;
+    void *m_fsMonitor = nullptr;   // latched single monitor for fullscreen (HMONITOR)
 
     QStringList getArgumentsFromFile();
     QString mdnsServiceName();   // stable "windows_<ComputerName>" Bonjour name

@@ -100,6 +100,10 @@ BOOL CALLBACK EnumWindowsProcFullscreen(HWND hwnd, LPARAM lParam) {
     return FALSE; // stop at first match
 }
 
+// Defined further down (windowed-mode helpers); declared here because the
+// fullscreen monitor latch needs it before its definition.
+static HWND findVideoRootWindow();
+
 // ---- Toggle gesture: 5 quick clicks in the top-right corner ---------------
 // While mirroring, the video window is borderless + TOPMOST and covers the
 // whole screen including the taskbar, so neither this app's window nor the
@@ -471,6 +475,9 @@ void MainWindow::toggleForceFullscreen(bool checked) {
     }
 
     if (checked) {
+        // Tray / checkbox path has no click hint: latch the screen the video
+        // window currently sits on (or the one under the mouse).
+        if (!m_fsMonitor) latchFullscreenMonitor();
         enforceVideoWindowFullscreen();   // applies to a live stream right away
         if (m_tray) {
             m_tray->showMessage("uxplay-windows", "Fullscreen enabled.",
@@ -707,6 +714,58 @@ void MainWindow::onAirplayStarted() {
     monitorTimer->start(300);
 }
 
+// Test-only: UXPLAY_TEST_FS_RECT="x,y,w,h" pretends the latched monitor is that
+// rectangle, so the single-monitor placement can be asserted on a one-screen
+// machine (see probe_dual_monitor.py).
+static bool testFullscreenRect(RECT *out) {
+    static bool parsed = false;
+    static bool present = false;
+    static RECT r{};
+    if (!parsed) {
+        parsed = true;
+        const QByteArray v = qgetenv("UXPLAY_TEST_FS_RECT");
+        if (!v.isEmpty()) {
+            int x = 0, y = 0, w = 0, h = 0;
+            if (sscanf(v.constData(), "%d,%d,%d,%d", &x, &y, &w, &h) == 4
+                && w > 0 && h > 0) {
+                r = RECT{x, y, x + w, y + h};
+                present = true;
+            }
+        }
+    }
+    if (present && out) *out = r;
+    return present;
+}
+
+// Pick the ONE monitor this fullscreen session lives on and remember it.
+// Preference: the screen the gesture was clicked on -> the screen the video
+// window currently sits on -> the screen under the mouse pointer. Latching is
+// deliberate: re-evaluating every 300 ms tick would make the picture hop
+// between monitors whenever the cursor crossed the edge.
+void MainWindow::latchFullscreenMonitor(void *hintMonitor) {
+    HMONITOR mon = static_cast<HMONITOR>(hintMonitor);
+    if (!mon) {
+        HWND hwnd = findVideoRootWindow();
+        if (hwnd) mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+    }
+    if (!mon) {
+        POINT pt{};
+        if (GetCursorPos(&pt)) mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+    }
+    if (!mon) mon = MonitorFromWindow(nullptr, MONITOR_DEFAULTTOPRIMARY);
+    if (mon != m_fsMonitor) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            printf("fullscreen monitor latched: %ld,%ld %ldx%ld\n",
+                   mi.rcMonitor.left, mi.rcMonitor.top,
+                   mi.rcMonitor.right - mi.rcMonitor.left,
+                   mi.rcMonitor.bottom - mi.rcMonitor.top);
+        }
+    }
+    m_fsMonitor = mon;
+}
+
 void MainWindow::enforceVideoWindowFullscreen() {
     FullscreenFindData data;
     data.pid = GetCurrentProcessId();
@@ -723,17 +782,33 @@ void MainWindow::enforceVideoWindowFullscreen() {
     // Never touch our own Qt main window (it must keep its normal chrome).
     if (hwnd == reinterpret_cast<HWND>(winId())) return;
 
-    // Use the virtual screen bounds so all monitors are covered; this also
-    // covers the taskbar area (WS_POPUP + TOPMOST draws over it).
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (vw <= 0 || vh <= 0) {
-        vw = GetSystemMetrics(SM_CXSCREEN);
-        vh = GetSystemMetrics(SM_CYSCREEN);
-        vx = 0; vy = 0;
+    // Fullscreen covers exactly ONE monitor — never the virtual desktop. On a
+    // dual-screen setup the old code used SM_*VIRTUALSCREEN, which stretched
+    // the mirror across both displays (half on each). The monitor is latched
+    // when fullscreen is entered (see latchFullscreenMonitor) and kept for the
+    // whole session, so the picture cannot jump between screens when the mouse
+    // moves. rcMonitor (not rcWork) is used on purpose: it includes the taskbar
+    // area, which the TOPMOST popup then covers.
+    RECT target{};
+    if (!testFullscreenRect(&target)) {
+        HMONITOR mon = static_cast<HMONITOR>(m_fsMonitor);
+        if (!mon) {
+            mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+            m_fsMonitor = mon;
+        }
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            target = mi.rcMonitor;
+        } else {
+            target = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN),
+                          GetSystemMetrics(SM_CYSCREEN)};
+        }
     }
+    const int vx = target.left;
+    const int vy = target.top;
+    const int vw = target.right - target.left;
+    const int vh = target.bottom - target.top;
 
     // Strip caption, thick frame, border and system menu -> borderless popup.
     LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
@@ -830,22 +905,25 @@ void MainWindow::uninstallExitGestureHook() {
 }
 
 void MainWindow::handleExitGestureClick(int screenX, int screenY) {
-    // Hot zone = top-right corner of the virtual screen. Sized relative to the
-    // screen (clamped) so it feels the same on 1080p and 4K.
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (vw <= 0 || vh <= 0) {
-        vx = 0; vy = 0;
-        vw = GetSystemMetrics(SM_CXSCREEN);
-        vh = GetSystemMetrics(SM_CYSCREEN);
+    // Hot zone = top-right corner of the monitor the click landed on (not of
+    // the virtual desktop): on a multi-monitor desk every screen has its own
+    // corner, and the one you click is the one that goes fullscreen.
+    POINT pt{screenX, screenY};
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) {
+        g_exitGestureClicks = 0;
+        return;
     }
-    const int hw = qBound(160, vw / 6, 360);
-    const int hh = qBound(120, vh / 6, 280);
+    const RECT mr = mi.rcMonitor;
+    const int mw = mr.right - mr.left;
+    const int mh = mr.bottom - mr.top;
+    const int hw = qBound(160, mw / 6, 360);
+    const int hh = qBound(120, mh / 6, 280);
 
-    const bool inZone = screenX >= vx + vw - hw && screenX <= vx + vw &&
-                        screenY >= vy && screenY <= vy + hh;
+    const bool inZone = screenX >= mr.right - hw && screenX <= mr.right &&
+                        screenY >= mr.top && screenY <= mr.top + hh;
     if (!inZone) {
         g_exitGestureClicks = 0;   // a click elsewhere resets the sequence
         return;
@@ -864,6 +942,10 @@ void MainWindow::handleExitGestureClick(int screenX, int screenY) {
         const bool wasFullscreen = isForceFullscreenEnabled();
         printf("toggle gesture (5 clicks, top-right) -> %s\n",
                wasFullscreen ? "windowed" : "fullscreen");
+        if (!wasFullscreen) {
+            // Go fullscreen on the screen whose corner was clicked.
+            m_fsMonitor = mon;
+        }
         // Never touch windows inside a hook callback — queue to the event loop.
         if (wasFullscreen) {
             QMetaObject::invokeMethod(this, &MainWindow::exitToWindowedMode,
@@ -922,10 +1004,18 @@ void MainWindow::exitToWindowedMode() {
         LONG_PTR exStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
         SetWindowLongPtr(hwnd, GWL_EXSTYLE, exStyle & ~WS_EX_TOPMOST);
 
-        // Size down to 80% of the work area (i.e. the screen minus the taskbar)
-        // and centre it there, so the taskbar and title bar are usable again.
+        // Size down to 80% of *this monitor's* work area (the screen minus the
+        // taskbar) and centre it there, so the window comes back on the same
+        // display it was fullscreen on (SPI_GETWORKAREA would only know the
+        // primary monitor on a multi-screen desk).
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
         RECT work{};
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+            work = mi.rcWork;
+        } else {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        }
         int ww = work.right - work.left;
         int wh = work.bottom - work.top;
         if (ww < 200 || wh < 150) {
@@ -940,8 +1030,13 @@ void MainWindow::exitToWindowedMode() {
         SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, w, h,
                      SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         SetForegroundWindow(hwnd);
-        printf("video window restored to windowed mode %dx%d\n", w, h);
+        printf("video window restored to windowed mode %dx%d (monitor %ld,%ld)\n",
+               w, h, work.left, work.top);
     }
+
+    // Forget the latched monitor: the next fullscreen picks a screen again
+    // (the one the gesture is clicked on, or wherever the window sits).
+    m_fsMonitor = nullptr;
 
     if (m_tray) {
         m_tray->showMessage(
@@ -956,8 +1051,9 @@ void MainWindow::exitToWindowedMode() {
 void MainWindow::onAirplayStopped() {
     m_running = false;
     // The video HWND is gone with the stream: disarm the gesture until a new
-    // mirror goes fullscreen again.
+    // mirror goes fullscreen again, and forget the screen we had latched.
     uninstallExitGestureHook();
+    m_fsMonitor = nullptr;
     updateStatus();
     
     if (!m_quitting) {
