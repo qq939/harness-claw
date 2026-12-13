@@ -1209,8 +1209,26 @@ bool MainWindow::isWindowsServicePresent(const std::wstring& serviceName) const 
 bool MainWindow::ensureBonjourServiceInstalled() {
     const std::wstring serviceName = L"Bonjour Service";
 
+    // A running service is not enough: it must point at THIS copy of the
+    // package. Otherwise the folder was moved, or another build (an older
+    // portable directory, a test copy) installed the service last. Discovery
+    // then dies the moment that other folder is deleted — which looks exactly
+    // like "iPhone can't find the receiver any more". Re-point it at our own
+    // mDNSResponder.exe so the app is relocatable.
     if (isWindowsServicePresent(serviceName)) {
-        return true;
+        const QString expected = QDir::toNativeSeparators(
+            QCoreApplication::applicationDirPath() + "/mDNSResponder.exe");
+        const QString actual = windowsServiceBinaryPath(serviceName);
+        if (actual.isEmpty() || actual.compare(expected, Qt::CaseInsensitive) == 0) {
+            return true;   // unknown path: leave it alone rather than risk a UAC loop
+        }
+        qDebug() << "Bonjour service points elsewhere, repairing:" << actual << "->" << expected;
+        mdns::MdnsResponder::remove();
+        mdns::MdnsResponder::install();
+        if (isWindowsServicePresent(serviceName)) {
+            qDebug() << "Bonjour service re-pointed at this package";
+            return true;
+        }
     }
 
     // No interactive prompt: repairing/installing Bonjour is required for the
@@ -1241,6 +1259,28 @@ bool MainWindow::ensureBonjourServiceInstalled() {
             QSystemTrayIcon::Warning, 5000);
     }
     return false;
+}
+
+// Binary path the Windows SCM has on file for a service (empty when unknown).
+QString MainWindow::windowsServiceBinaryPath(const std::wstring& serviceName) const {
+    QString result;
+    SC_HANDLE hSCM = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!hSCM) return result;
+    SC_HANDLE hSvc = OpenServiceW(hSCM, serviceName.c_str(), SERVICE_QUERY_CONFIG);
+    if (hSvc) {
+        DWORD needed = 0;
+        QueryServiceConfigW(hSvc, nullptr, 0, &needed);
+        if (needed > 0) {
+            std::vector<BYTE> buffer(needed);
+            auto *cfg = reinterpret_cast<LPQUERY_SERVICE_CONFIGW>(buffer.data());
+            if (QueryServiceConfigW(hSvc, cfg, needed, &needed) && cfg->lpBinaryPathName) {
+                result = QString::fromWCharArray(cfg->lpBinaryPathName).trimmed();
+            }
+        }
+        CloseServiceHandle(hSvc);
+    }
+    CloseServiceHandle(hSCM);
+    return result;
 }
 
 bool MainWindow::serviceExistsRaw(const std::wstring& serviceName) const {

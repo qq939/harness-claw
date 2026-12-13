@@ -805,6 +805,19 @@ static std::string find_uxplay_config_file() {
     return no_config_file;
 }
 
+// Diagnostic breadcrumbs: append a line to the file named by UXPLAY_TRACE.
+// stdout/stderr may be unreachable when the engine runs inside the Qt GUI, so
+// this writes straight to its own file and is a no-op in production.
+static void traceMark(const char *mark) {
+    const char *p = getenv("UXPLAY_TRACE");
+    if (!p || !*p) return;
+    FILE *f = fopen(p, "a");
+    if (!f) return;
+    fprintf(f, "%s\n", mark);
+    fflush(f);
+    fclose(f);
+}
+
 static std::string find_mac () {
 /*  finds the MAC address of a network interface *
  *  in a Windows, Linux, *BSD or macOS system.   */
@@ -2885,6 +2898,7 @@ static void real_main (int argc, char *argv[]) {
 #else
 int start_uxplay (int argc, char *argv[]) {
 #endif
+    traceMark("real_main: enter");
     std::vector<char> server_hw_addr;
     std::string config_file = "";
 
@@ -3135,10 +3149,12 @@ int start_uxplay (int argc, char *argv[]) {
         append_hostname(server_name);
     }
 
+    traceMark("before gstreamer_init");
     if (!gstreamer_init()) {
         LOGE ("stopping");
         exit (1);
     }
+    traceMark("after gstreamer_init");
 
     render_logger = logger_init();
     logger_set_callback(render_logger, log_callback, NULL);
@@ -3149,11 +3165,14 @@ int start_uxplay (int argc, char *argv[]) {
     } else {
         LOGI("audio_disabled");
     }
+    traceMark("after logger_init");
     if (use_video) {
+        traceMark("before video_renderer_init");
         video_renderer_init(render_logger, server_name.c_str(), videoflip, video_parser.c_str(), rtp_pipeline.c_str(),
                             video_decoder.c_str(), video_converter.c_str(), videosink.c_str(),
                             videosink_options.c_str(), fullscreen, video_sync, h265_support,
                             render_coverart, playbin_version, NULL);
+        traceMark("after video_renderer_init");
         video_renderer_start();
 #ifdef __OpenBSD__
     } else {
@@ -3173,7 +3192,9 @@ int start_uxplay (int argc, char *argv[]) {
 
     if (!use_random_hw_addr) {
         if (strlen(mac_address.c_str()) == 0) {
+            traceMark("before find_mac");
             mac_address = find_mac();
+            traceMark("after find_mac");
             LOGI("using system MAC address %s",mac_address.c_str());	    
         } else {
             LOGI("using user-set MAC address %s",mac_address.c_str());
@@ -3206,10 +3227,12 @@ int start_uxplay (int argc, char *argv[]) {
         }	  
     }
 
+    traceMark("before start_dnssd");
     if (start_dnssd(server_hw_addr, server_name)) {
         cleanup(false);
         return 1;
     }
+    traceMark("after start_dnssd / before start_raop_server");
     if (start_raop_server(display, tcp, udp, debug_log)) {
         stop_dnssd();
         cleanup(false);
@@ -3234,6 +3257,7 @@ int start_uxplay (int argc, char *argv[]) {
         LOGI("Bluetooth LE beacon-based service discovery is possible: PID data written to %s", ble_filename.c_str());
     }
     
+    traceMark("after start_raop_server / before register_dnssd");
     if (register_dnssd()) {
         stop_raop_server();
         stop_dnssd();
@@ -3245,7 +3269,9 @@ int start_uxplay (int argc, char *argv[]) {
     reconnect:
     compression_type = 0;
     close_window = new_window_closing_behavior;
+    traceMark("entering main_loop");
     main_loop();
+    traceMark("main_loop returned");
         if (do_shutdown) {
         LOGI("Stopping RAOP Server...");
         stop_raop_server();

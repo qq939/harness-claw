@@ -23,6 +23,13 @@
 # define __has_extension __has_feature
 #endif
 
+#if defined(_WIN32)
+/* winsock2.h must precede windows.h (pulled in by compat.h / dns_sd.h). */
+# include <winsock2.h>
+# include <iphlpapi.h>
+# include <ipifcons.h>
+#endif
+
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -42,6 +49,89 @@
 
 #define MAX_DEVICEID 18
 #define MAX_SERVNAME 256
+
+/*
+ * Which network interface should carry the AirPlay advertisements?
+ *
+ * Passing 0 ("any interface") lets mDNSResponder pick the interface used for
+ * the host's A record. On a machine that has a virtual adapter which is up but
+ * carries an APIPA address (169.254.x.x) — an idle Tailscale / VPN / Hyper-V /
+ * disconnected dock adapter — Bonjour may publish THAT address instead of the
+ * real LAN one. iOS then resolves the receiver to an unreachable address and
+ * screen mirroring fails the instant it starts.
+ *
+ * So pin registration to the interface holding a routable IPv4 address, and
+ * among those prefer the lowest interface metric, which is the same choice
+ * Windows makes when routing. Returns 0 (any) when nothing qualifies, so a
+ * plain single-NIC machine behaves exactly as before.
+ */
+#ifdef _WIN32
+static uint32_t dnssd_lan_interface_index(void) {
+    ULONG size = 32 * 1024;
+    PIP_ADAPTER_ADDRESSES addrs = (PIP_ADAPTER_ADDRESSES) malloc(size);
+    if (!addrs) return 0;
+
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST
+                        | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG rc = GetAdaptersAddresses(AF_INET, flags, NULL, addrs, &size);
+    if (rc == ERROR_BUFFER_OVERFLOW) {
+        free(addrs);
+        addrs = (PIP_ADAPTER_ADDRESSES) malloc(size);
+        if (!addrs) return 0;
+        rc = GetAdaptersAddresses(AF_INET, flags, NULL, addrs, &size);
+    }
+    if (rc != NO_ERROR) {
+        free(addrs);
+        return 0;
+    }
+
+    uint32_t best = 0;
+    ULONG best_metric = 0xFFFFFFFFu;
+    PIP_ADAPTER_ADDRESSES a;
+    for (a = addrs; a; a = a->Next) {
+        PIP_ADAPTER_UNICAST_ADDRESS ua;
+        const struct sockaddr_in *sin;
+        uint32_t ip;
+
+        if (a->OperStatus != IfOperStatusUp) continue;
+        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        if (a->PhysicalAddressLength != 6) continue;   /* skip tunnels/loopback */
+
+        ua = a->FirstUnicastAddress;
+        if (!ua || !ua->Address.lpSockaddr) continue;
+        if (ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+
+        sin = (const struct sockaddr_in *) ua->Address.lpSockaddr;
+        ip = ntohl(sin->sin_addr.s_addr);
+        if ((ip >> 24) == 127) continue;                        /* loopback */
+        if ((ip >> 24) == 169 && ((ip >> 16) & 0xFF) == 254) continue; /* APIPA */
+        /* 100.64.0.0/10 is carrier-grade NAT space, which Tailscale and some
+         * VPNs hand out. A receiver advertised there is unreachable for an
+         * iPhone that sits on the ordinary LAN. */
+        if ((ip >> 22) == (100u << 2 | 1u)) continue;   /* 100.64.0.0/10 */
+        if (ip == 0) continue;
+
+        if (a->Ipv4Metric < best_metric) {
+            best_metric = a->Ipv4Metric;
+            best = (uint32_t) a->IfIndex;
+        }
+    }
+    free(addrs);
+    return best;
+}
+#endif
+
+static uint32_t dnssd_default_interface(void) {
+    static uint32_t cached = 0xFFFFFFFFu;
+    if (cached == 0xFFFFFFFFu) {
+#ifdef _WIN32
+        cached = dnssd_lan_interface_index();
+#else
+        cached = 0;
+#endif
+    }
+    return cached;
+}
 
 #if defined(HAVE_LIBDL) && !defined(__APPLE__)
 # define USE_LIBDL 1
@@ -345,7 +435,7 @@ dnssd_register_raop(dnssd_t *dnssd, unsigned short port)
     strncat(servname, dnssd->name, sizeof(servname)-strlen(servname)-1);
 
     /* Register the service */
-    DNSServiceErrorType retval = dnssd->DNSServiceRegister(&dnssd->raop_service, 0, 0,
+    DNSServiceErrorType retval = dnssd->DNSServiceRegister(&dnssd->raop_service, 0, dnssd_default_interface(),
                                                           servname, "_raop._tcp",
                                                           NULL, NULL,
                                                           htons(port),
@@ -398,7 +488,7 @@ dnssd_register_airplay(dnssd_t *dnssd, unsigned short port)
     dnssd->TXTRecordSetValue(&dnssd->airplay_record, "vv", strlen(AIRPLAY_VV), AIRPLAY_VV);
 
     /* Register the service */
-    DNSServiceErrorType retval = dnssd->DNSServiceRegister(&dnssd->airplay_service, 0, 0,
+    DNSServiceErrorType retval = dnssd->DNSServiceRegister(&dnssd->airplay_service, 0, dnssd_default_interface(),
                                                            dnssd->name, "_airplay._tcp",
                                                            NULL, NULL,
                                                            htons(port),

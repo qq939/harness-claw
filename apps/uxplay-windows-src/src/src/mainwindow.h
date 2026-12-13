@@ -74,8 +74,10 @@ private:
     QStringList getArgumentsFromFile();
     QString mdnsServiceName();   // stable "windows_<ComputerName>" Bonjour name
     void ensureSettingsFileExists();
-    bool ensureBonjourServiceInstalled();    bool isWindowsServicePresent(const std::wstring &serviceName) const;
+    bool ensureBonjourServiceInstalled();
+    bool isWindowsServicePresent(const std::wstring &serviceName) const;
     bool serviceExistsRaw(const std::wstring &serviceName) const;
+    QString windowsServiceBinaryPath(const std::wstring &serviceName) const;
     void restartApplication();
 
     bool isAutostartEnabled() const;

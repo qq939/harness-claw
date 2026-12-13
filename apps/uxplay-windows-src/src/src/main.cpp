@@ -73,6 +73,7 @@ int main(int argc, char *argv[]) {
             // the app was running (broke diagnostics and the e2e tests).
             QFile::remove(nativeLog);
             FILE *nf = _fsopen(nativeLog.toLocal8Bit().constData(), "w", _SH_DENYNO);
+            logLine(QString("native log open: ") + (nf ? "ok" : "FAILED") + " " + nativeLog);
             if (nf) {
                 _dup2(_fileno(nf), _fileno(stdout));
                 _dup2(_fileno(nf), _fileno(stderr));
