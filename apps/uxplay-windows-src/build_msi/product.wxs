@@ -1,0 +1,269 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="uxplay-windows (Fullscreen Edition)"
+    Manufacturer="community"
+    Version="2.0.0.1741"
+    UpgradeCode="00000eaf-dcca-458f-ab77-aaef11ce4ba8"
+    Language="1033"
+    Scope="perMachine">
+
+    <MajorUpgrade AllowDowngrades="yes" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+        <Directory Id="INSTALLDIR" Name="uxplay-windows">
+          <Directory Id="dir_generic" Name="generic">
+            <Component Id="comp_generic" Guid="200C28C4-FDAA-537C-B113-DA0D05A1114E">
+              <File Source="release_new/generic/qtuiotouchplugin.dll" KeyPath="yes" />
+            </Component>
+          </Directory>
+          <Directory Id="dir_imageformats" Name="imageformats">
+            <Component Id="comp_imageformats" Guid="73BCC630-4C36-5CAF-90B2-3A3E9F97F8A0">
+              <File Source="release_new/imageformats/qgif.dll" KeyPath="yes" />
+              <File Source="release_new/imageformats/qico.dll" />
+              <File Source="release_new/imageformats/qjpeg.dll" />
+            </Component>
+          </Directory>
+          <Directory Id="dir_networkinformation" Name="networkinformation">
+            <Component Id="comp_networkinformation" Guid="ED79562D-4591-5DB8-A4B8-C8F4F187B1DF">
+              <File Source="release_new/networkinformation/qglib.dll" KeyPath="yes" />
+              <File Source="release_new/networkinformation/qnetworklistmanager.dll" />
+            </Component>
+          </Directory>
+          <Directory Id="dir_platforms" Name="platforms">
+            <Component Id="comp_platforms" Guid="B119D24A-C876-526A-90DC-058DA5763BED">
+              <File Source="release_new/platforms/qdirect2d.dll" KeyPath="yes" />
+              <File Source="release_new/platforms/qminimal.dll" />
+              <File Source="release_new/platforms/qoffscreen.dll" />
+              <File Source="release_new/platforms/qwindows.dll" />
+            </Component>
+          </Directory>
+          <Directory Id="dir_resources" Name="resources">
+            <Component Id="comp_resources" Guid="57C78FB5-76C8-5972-9482-C56BB7668A0E">
+              <File Source="release_new/resources/icon.ico" KeyPath="yes" />
+              <File Source="release_new/resources/uxplay_arguments_list.txt" />
+            </Component>
+          </Directory>
+          <Directory Id="dir_styles" Name="styles">
+            <Component Id="comp_styles" Guid="25274A35-A1D7-5D0A-80FB-4C6BE4DDA899">
+              <File Source="release_new/styles/qmodernwindowsstyle.dll" KeyPath="yes" />
+            </Component>
+          </Directory>
+          <Directory Id="dir_tls" Name="tls">
+            <Component Id="comp_tls" Guid="0972929B-0C26-57E4-B92C-BACA89F0B061">
+              <File Source="release_new/tls/qcertonlybackend.dll" KeyPath="yes" />
+              <File Source="release_new/tls/qschannelbackend.dll" />
+            </Component>
+          </Directory>
+          <Component Id="comp_root" Guid="4E7E7724-0F0E-522D-B46F-BD0BC4ED77FD">
+            <File Source="release_new/Qt6Core.dll" KeyPath="yes" />
+            <File Source="release_new/Qt6Gui.dll" />
+            <File Source="release_new/Qt6Widgets.dll" />
+            <File Source="release_new/avcodec-63.dll" />
+            <File Source="release_new/avfilter-12.dll" />
+            <File Source="release_new/avformat-63.dll" />
+            <File Source="release_new/avutil-61.dll" />
+            <File Source="release_new/dnssd.dll" />
+            <File Source="release_new/ggml-1.dll" />
+            <File Source="release_new/ggml-base-1.dll" />
+            <File Source="release_new/libLerc.dll" />
+            <File Source="release_new/libSvtAv1Enc-4.dll" />
+            <File Source="release_new/libaom.dll" />
+            <File Source="release_new/libass-9.dll" />
+            <File Source="release_new/libb2-1.dll" />
+            <File Source="release_new/libbluray-4.dll" />
+            <File Source="release_new/libbrotlicommon.dll" />
+            <File Source="release_new/libbrotlidec.dll" />
+            <File Source="release_new/libbrotlienc.dll" />
+            <File Source="release_new/libbz2-1.dll" />
+            <File Source="release_new/libcairo-2.dll" />
+            <File Source="release_new/libcairo-gobject-2.dll" />
+            <File Source="release_new/libcrypto-4-x64.dll" />
+            <File Source="release_new/libcurl-4.dll" />
+            <File Source="release_new/libdatrie-1.dll" />
+            <File Source="release_new/libdav1d-7.dll" />
+            <File Source="release_new/libdeflate.dll" />
+            <File Source="release_new/libdouble-conversion.dll" />
+            <File Source="release_new/libdovi.dll" />
+            <File Source="release_new/libexpat-1.dll" />
+            <File Source="release_new/libffi-8.dll" />
+            <File Source="release_new/libfontconfig-1.dll" />
+            <File Source="release_new/libfreetype-6.dll" />
+            <File Source="release_new/libfribidi-0.dll" />
+            <File Source="release_new/libgcc_s_seh-1.dll" />
+            <File Source="release_new/libgdk_pixbuf-2.0-0.dll" />
+            <File Source="release_new/libgio-2.0-0.dll" />
+            <File Source="release_new/libglib-2.0-0.dll" />
+            <File Source="release_new/libgme.dll" />
+            <File Source="release_new/libgmodule-2.0-0.dll" />
+            <File Source="release_new/libgmp-10.dll" />
+            <File Source="release_new/libgnutls-30.dll" />
+            <File Source="release_new/libgobject-2.0-0.dll" />
+            <File Source="release_new/libgomp-1.dll" />
+            <File Source="release_new/libgraphite2.dll" />
+            <File Source="release_new/libgsm.dll" />
+            <File Source="release_new/libgstapp-1.0-0.dll" />
+            <File Source="release_new/libgstaudio-1.0-0.dll" />
+            <File Source="release_new/libgstbase-1.0-0.dll" />
+            <File Source="release_new/libgstcodecparsers-1.0-0.dll" />
+            <File Source="release_new/libgstcodecs-1.0-0.dll" />
+            <File Source="release_new/libgstd3d11-1.0-0.dll" />
+            <File Source="release_new/libgstd3d12-1.0-0.dll" />
+            <File Source="release_new/libgstd3dshader-1.0-0.dll" />
+            <File Source="release_new/libgstdxva-1.0-0.dll" />
+            <File Source="release_new/libgstmpegts-1.0-0.dll" />
+            <File Source="release_new/libgstpbutils-1.0-0.dll" />
+            <File Source="release_new/libgstreamer-1.0-0.dll" />
+            <File Source="release_new/libgstriff-1.0-0.dll" />
+            <File Source="release_new/libgstrtp-1.0-0.dll" />
+            <File Source="release_new/libgsttag-1.0-0.dll" />
+            <File Source="release_new/libgstvideo-1.0-0.dll" />
+            <File Source="release_new/libharfbuzz-0.dll" />
+            <File Source="release_new/libhogweed-7.dll" />
+            <File Source="release_new/libhwy.dll" />
+            <File Source="release_new/libiconv-2.dll" />
+            <File Source="release_new/libicudt78.dll" />
+            <File Source="release_new/libicuin78.dll" />
+            <File Source="release_new/libicuuc78.dll" />
+            <File Source="release_new/libidn2-0.dll" />
+            <File Source="release_new/libintl-8.dll" />
+            <File Source="release_new/libjbig-0.dll" />
+            <File Source="release_new/libjpeg-8.dll" />
+            <File Source="release_new/libjxl.dll" />
+            <File Source="release_new/libjxl_cms.dll" />
+            <File Source="release_new/libjxl_threads.dll" />
+            <File Source="release_new/liblc3-1.dll" />
+            <File Source="release_new/liblcms2-2.dll" />
+            <File Source="release_new/liblzma-5.dll" />
+            <File Source="release_new/libmd4c.dll" />
+            <File Source="release_new/libmodplug-1.dll" />
+            <File Source="release_new/libmp3lame-0.dll" />
+            <File Source="release_new/libmpg123-0.dll" />
+            <File Source="release_new/libnettle-9.dll" />
+            <File Source="release_new/libnghttp2-14.dll" />
+            <File Source="release_new/libnghttp3-9.dll" />
+            <File Source="release_new/libngtcp2-16.dll" />
+            <File Source="release_new/libngtcp2_crypto_ossl-0.dll" />
+            <File Source="release_new/libogg-0.dll" />
+            <File Source="release_new/libopencore-amrnb-0.dll" />
+            <File Source="release_new/libopencore-amrwb-0.dll" />
+            <File Source="release_new/libopenh264-8.dll" />
+            <File Source="release_new/libopenjp2-7.dll" />
+            <File Source="release_new/libopus-0.dll" />
+            <File Source="release_new/liborc-0.4-0.dll" />
+            <File Source="release_new/libp11-kit-0.dll" />
+            <File Source="release_new/libpango-1.0-0.dll" />
+            <File Source="release_new/libpangocairo-1.0-0.dll" />
+            <File Source="release_new/libpangoft2-1.0-0.dll" />
+            <File Source="release_new/libpangowin32-1.0-0.dll" />
+            <File Source="release_new/libpcre2-16-0.dll" />
+            <File Source="release_new/libpcre2-8-0.dll" />
+            <File Source="release_new/libpixman-1-0.dll" />
+            <File Source="release_new/libplacebo-387.dll" />
+            <File Source="release_new/libplist-2.0.dll" />
+            <File Source="release_new/libpng16-16.dll" />
+            <File Source="release_new/libpsl-5.dll" />
+            <File Source="release_new/librav1e.dll" />
+            <File Source="release_new/librsvg-2-2.dll" />
+            <File Source="release_new/librtmp-1.dll" />
+            <File Source="release_new/libshaderc_shared.dll" />
+            <File Source="release_new/libsharpyuv-0.dll" />
+            <File Source="release_new/libsoxr.dll" />
+            <File Source="release_new/libspeex-1.dll" />
+            <File Source="release_new/libspirv-cross-c-shared.dll" />
+            <File Source="release_new/libsrt.dll" />
+            <File Source="release_new/libssh.dll" />
+            <File Source="release_new/libssh2-1.dll" />
+            <File Source="release_new/libssl-4-x64.dll" />
+            <File Source="release_new/libstdc++-6.dll" />
+            <File Source="release_new/libtasn1-6.dll" />
+            <File Source="release_new/libthai-0.dll" />
+            <File Source="release_new/libtheoradec-2.dll" />
+            <File Source="release_new/libtheoraenc-2.dll" />
+            <File Source="release_new/libtiff-6.dll" />
+            <File Source="release_new/libunibreak-7.dll" />
+            <File Source="release_new/libunistring-5.dll" />
+            <File Source="release_new/libva.dll" />
+            <File Source="release_new/libva_win32.dll" />
+            <File Source="release_new/libvidstab.dll" />
+            <File Source="release_new/libvorbis-0.dll" />
+            <File Source="release_new/libvorbisenc-2.dll" />
+            <File Source="release_new/libvpl-2.dll" />
+            <File Source="release_new/libvpx-1.dll" />
+            <File Source="release_new/libwebp-7.dll" />
+            <File Source="release_new/libwebpmux-3.dll" />
+            <File Source="release_new/libwhisper-1.dll" />
+            <File Source="release_new/libwinpthread-1.dll" />
+            <File Source="release_new/libx264-165.dll" />
+            <File Source="release_new/libx265-217.dll" />
+            <File Source="release_new/libxml2-16.dll" />
+            <File Source="release_new/libz-1.dll" />
+            <File Source="release_new/libzimg-2.dll" />
+            <File Source="release_new/libzstd.dll" />
+            <File Source="release_new/libzvbi-0.dll" />
+            <File Source="release_new/swresample-7.dll" />
+            <File Source="release_new/swscale-10.dll" />
+            <File Source="release_new/uxplay-bluetooth-beacon.exe" />
+            <File Source="release_new/vulkan-1.dll" />
+            <File Source="release_new/xvidcore.dll" />
+            <File Source="release_new/zlib1.dll" />
+          </Component>
+        </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Component Id="AppExeComponent" Guid="347EB220-C694-5EFA-9866-E9DE0C13A545" Directory="INSTALLDIR">
+      <File Id="AppExeFile" Source="release_new/uxplay-windows.exe" KeyPath="yes">
+        <Shortcut Id="StartMenuShortcut" Name="uxplay-windows (Fullscreen)"
+                  Directory="ProgramMenuFolder" WorkingDirectory="INSTALLDIR" Advertise="no" />
+      </File>
+    </Component>
+
+    <!-- Bonjour service: required for AirPlay mDNS discovery. Installing it
+         through the MSI guarantees the service binary exists at a valid path
+         and the service is running, which the app alone cannot do without an
+         extra UAC prompt. -->
+    <Component Id="BonjourComponent" Guid="CA703E30-C8AF-50C8-BAB4-138C679360BC" Directory="INSTALLDIR">
+      <File Id="MdnsResponderExe" Source="release_new/mDNSResponder.exe" KeyPath="yes" />
+      <ServiceInstall Id="BonjourServiceInstall"
+                      Name="Bonjour Service"
+                      DisplayName="Bonjour Service"
+                      Description="Bonjour Service (mDNSResponder) used for AirPlay discovery"
+                      Type="ownProcess"
+                      Start="auto"
+                      ErrorControl="normal">
+        <ServiceDependency Id="Tcpip" />
+      </ServiceInstall>
+      <ServiceControl Id="BonjourServiceControl"
+                      Name="Bonjour Service"
+                      Start="install"
+                      Stop="both"
+                      Remove="uninstall"
+                      Wait="no" />
+    </Component>
+
+    <Component Id="DesktopShortcutComponent" Guid="72A1A6AE-0C63-5EFE-9CFB-D3F1049536D5" Directory="DesktopFolder">
+      <RegistryValue Root="HKCU" Key="Software\community\uxplay-windows-fs"
+                     Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      <Shortcut Id="DesktopShortcut" Name="AirPlay 全屏接收器"
+                Target="[INSTALLDIR]uxplay-windows.exe" WorkingDirectory="INSTALLDIR" Advertise="no" />
+    </Component>
+
+    <Feature Id="MainFeature" Title="uxplay-windows" Level="1">
+      <ComponentRef Id="comp_generic" />
+      <ComponentRef Id="comp_imageformats" />
+      <ComponentRef Id="comp_networkinformation" />
+      <ComponentRef Id="comp_platforms" />
+      <ComponentRef Id="comp_resources" />
+      <ComponentRef Id="comp_styles" />
+      <ComponentRef Id="comp_tls" />
+      <ComponentRef Id="comp_root" />
+      <ComponentRef Id="AppExeComponent" />
+      <ComponentRef Id="BonjourComponent" />
+      <ComponentRef Id="DesktopShortcutComponent" />
+    </Feature>
+
+  </Package>
+</Wix>

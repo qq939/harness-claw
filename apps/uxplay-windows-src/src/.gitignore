@@ -1,0 +1,5 @@
+build/*
+release/
+.idea/
+Bonjour SDK/
+dnssd.dll
