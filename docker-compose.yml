@@ -58,8 +58,8 @@ services:
       - ./logs:/logs
       - ./logs/hermit:/logs/hermit
       # 相对路径按 compose 文件所在目录解析，与 ${PWD} 无关
-      - ../frpc:/Users/jimjiang/Downloads/frpc
-      - ../frp:/Users/jimjiang/Downloads/frp
+      # 2026-12-31 frpc 拆分：control 只读写本项目 frp/frpc-harness.ini（harness 端口 <20000）
+      - ./frp:/Users/jimjiang/Downloads/frp
       - ./config/rules:/config/rules
     networks:
       - openclaw-network
@@ -133,3 +133,12 @@ services:
       - ./config/rules:/config/rules:rw
     networks:
       - openclaw-network
+
+  frpc:
+    image: fatedier/frpc:v0.65.0
+    container_name: hermit-frpc
+    restart: unless-stopped
+    network_mode: host
+    command: ["-c", "/etc/frp/frpc-harness.ini"]
+    volumes:
+      - ./frp:/etc/frp

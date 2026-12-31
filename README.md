@@ -355,7 +355,7 @@ ssh -i ~/.ssh/hermit_agent -p 19022 jiang@dimond.top "hostname; whoami"
 # jiang
 ```
 
-frp 侧规则（`frpc.ini`，改完 `docker restart frpc`）：
+frp 侧规则（`frp/frpc-harness.ini`，改完 `docker restart hermit-frpc`）：
 
 ```ini
 [ssh]
@@ -366,6 +366,7 @@ remote_port = 19022
 ```
 
 > 注：不需要再单开 18022 之类的端口，19022 这一条就是宿主机的 SSH 入口。
+> 2026-12-31 起 hermit-claw 只管理 harness 自己的 frpc（`frp/frpc-harness.ini` + compose 容器 `hermit-frpc`，端口 `<20000`）；2xxxx 端口由 harmony 的 `frpc-harmony.ini` / `harmony-frpc` 管理。
 ## 端口映射（面板「端口」按钮）
 
 每张卡片除了默认的 `8082:<宿主端口>`，还可以加映射（例如把容器内 8080 暴露到宿主机 19112）。
@@ -373,20 +374,20 @@ remote_port = 19022
 - 点卡片上的「端口」：弹窗列出 `主端口 8082:19xxx`（不可删）和所有附加映射（可逐条删除）
 - 输入 `容器端口:宿主机端口` 后点「添加」，再「保存并重建」→ 写 `workspaces/<卡片>/config/port.txt` 并重建容器
 - 接口：`GET /api/agents/<name>/ports`（读）、`POST /api/agents/<name>/ports`（`{"ports":["8080:19112"]}`，写 + 重建）
-- 要让新端口公网可达，还需在宿主机 `frp/frpc.ini` 加一条 `[19112] → remote_port=19112` 并重启 frpc
+- 要让新端口公网可达，还需在宿主机 `frp/frpc-harness.ini` 加一条 `[harness-19112] → remote_port=19112` 并重启 `hermit-frpc`（2xxxx 端口写到 harmony 的 `frpc-harmony.ini`）
 ### frp 规则归属（appfrpc.ini）
 
-`frp/frpc.ini` 旁边有一个 `appfrpc.ini`，只记录**段标题**：
+`frp/frpc-harness.ini` 旁边有一个 `appfrpc.ini`，只记录**段标题**：
 
 ```ini
-# appfrpc.ini — control 自动维护：下列段由 app 管理，其余段为 frpc.ini 原有
+# appfrpc.ini — control 自动维护：下列段由 app 管理，其余段为 frpc-harness.ini 原有
 [harness-19080]
 [harness-19081]
 ...
 ```
 
 - 列在 `appfrpc.ini` 里的段 ← app 创建/管理（命名约定 `[harness-<宿主端口>]`），可增删改
-- 不在里面的段（`[common]`、`[ssh]` 等）← frpc.ini 原有，app 只读，删除请求会被拒绝
+- 不在里面的段（`[common]`、`[ssh]` 等）← frpc-harness.ini 原有，app 只读，删除请求会被拒绝
 - 旧命名 `[mac<端口>]` 会在下次同步时自动迁移成 `[harness-<端口>]`
 - 查询：`GET /api/frpc/rules` → `{app_managed, external, missing_in_frpc}`
 - 写入：原子替换 + 保留 5 份备份；重启后按端口验证 `start proxy success`，未生效自动回滚

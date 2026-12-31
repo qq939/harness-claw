@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""TDD 校验：control 创建容器卡片时 frpc 规则同步兼容 frp / frpc 两种目录。
+"""TDD 校验：2026-12-31 frpc 拆分后，hermit-claw 只管理 harness 自己的 frpc。
 
 覆盖点：
-  1) control/app.py 兼容 frp 与 frpc 两种配置目录（FRPC_PATH / FRPC_ALT_PATH）。
-  2) control/app.py 提供 resolve_frpc_config_path 动态探测实际存在的 frpc.ini。
-  3) add_frpc_rule 每次写入前动态解析路径，不再依赖固定 FRPC_CONFIG_PATH。
-  4) docker-compose.yml 同时挂载 ../frpc 与 ../frp 两个目录。
+  1) control/app.py 指向 frpc-harness.ini，重启容器为 hermit-frpc，端口只管理 <20000。
+  2) resolve_frpc_config_path() 按 FRPC_CONFIG_FILE 动态探测实际目录。
+  3) frpc_sync() 把 >=20000 的端口标记 delegated，不写进 harness 配置。
+  4) docker-compose.yml 的 control 挂载项目 ./frp；frpc 服务挂载 ./frp:/etc/frp。
+  5) 线上不变量：hermit-frpc 的 StartedAt 不能早于 frpc-harness.ini 的 mtime。
 
 超时机制：整个校验在守护线程中执行，主线程 join(timeout)，超时判失败。
 """
@@ -37,36 +38,37 @@ def run():
     app = read("control/app.py")
     compose = read("docker-compose.yml")
 
-    # 1) 兼容两种目录
-    check("control FRPC_PATH frpc dir", 'FRPC_PATH = "/Users/jimjiang/Downloads/frpc"' in app)
-    check("control FRPC_ALT_PATH frp dir", 'FRPC_ALT_PATH = "/Users/jimjiang/Downloads/frp"' in app)
+    # 1) 路径 / 文件名 / 容器名 / 端口归属
+    check("control FRPC_PATH frp dir", 'FRPC_PATH = "/Users/jimjiang/Downloads/frp"' in app)
+    check("control FRPC_ALT_PATH fallback", 'FRPC_ALT_PATH = "/Users/jimjiang/Downloads/frpc"' in app)
+    check("control config file frpc-harness.ini", 'FRPC_CONFIG_FILE = "frpc-harness.ini"' in app)
+    check("control frpc container hermit-frpc", 'FRPC_CONTAINER_DEFAULT = "hermit-frpc"' in app)
+    check("control managed port ceiling 20000", 'FRPC_MANAGED_MAX_PORT = 20000' in app)
 
     # 2) 动态探测函数
     check("control has resolve_frpc_config_path", "def resolve_frpc_config_path" in app)
-    check("control resolve probes frpc.ini", 'os.path.join(d, "frpc.ini")' in app)
-
-    # 3) add_frpc_rule 动态解析，不再依赖固定 FRPC_CONFIG_PATH
+    check("control resolve probes FRPC_CONFIG_FILE", "os.path.join(d, FRPC_CONFIG_FILE)" in app)
+    check("control no longer hardcodes frpc.ini", '"frpc.ini"' not in app)
     check("control no fixed FRPC_CONFIG_PATH", "FRPC_CONFIG_PATH" not in app)
-    check("control add_frpc_rule uses cfg_path", "cfg_path = resolve_frpc_config_path()" in app)
 
-    # 3b) 19095 事故：section 已存在时**不能**连"重启 frpc"一起跳过
-    #     （"配置里写了" ≠ "frps 上生效"：端口复用留下的旧条目会让新卡片的映射永远建不起来）
-    body = app.split("def add_frpc_rule")[1].split("\n    def ")[0]
-    check("add_frpc_rule no early-return on existing section", "already configured, skipping" not in body)
-    check("add_frpc_rule always restarts frpc",
-          'containers.get("frpc")' in body and "container.restart()" in body)
-    check("add_frpc_rule rewrites stale section", "rewrote" in body and "new_content" in body)
+    # 3) 重启与端口过滤
+    restart_body = app.split("def _frpc_restart_verified")[1].split("\n    def ")[0]
+    check("restart uses hermit-frpc container", "containers.get(_frpc_container_name())" in restart_body)
+    check("restart still calls container.restart()", "container.restart()" in restart_body)
+    check("control filters 2xxxx ports", "def _is_harness_frpc_port" in app and "delegated" in app)
+    check("add_frpc_rule still syncs", "return frpc_sync(add_ports=[port]" in app)
 
-    # 4) docker-compose 同时挂载两种目录
-    #    注意：路径已从 ${PWD}/../frpc 改成相对路径 ../frpc —— compose 的相对路径按
-    #    compose 文件所在目录解析，跟执行 compose 的 shell 的 ${PWD} 无关，更可靠。
-    check("compose mounts ../frpc", "../frpc:/Users/jimjiang/Downloads/frpc" in compose)
-    check("compose mounts ../frp", "../frp:/Users/jimjiang/Downloads/frp" in compose)
+    # 4) docker-compose 挂载
+    #    2026-12-31：control 只挂项目内 ./frp；harness frpc 服务也挂 ./frp:/etc/frp。
+    check("compose mounts project frp into control", "./frp:/Users/jimjiang/Downloads/frp" in compose)
+    check("compose control drops ../frpc", "../frpc:/Users/jimjiang/Downloads/frpc" not in compose)
+    check("compose control drops ../frp", "../frp:/Users/jimjiang/Downloads/frp" not in compose)
+    check("compose frpc service mounts ./frp", "./frp:/etc/frp" in compose)
+    check("compose frpc service is hermit-frpc", "container_name: hermit-frpc" in compose)
     active = [l for l in compose.splitlines() if not l.strip().startswith("#")]
     check("compose has no active ${PWD} dependency", all("${PWD}" not in l for l in active))
 
-    # 5) 线上不变量：frpc 载入的配置不能比 frpc.ini 旧
-    #    （否则就是"改了配置文件但没让 frpc 加载"——19095 公网被拒绝就是这个原因）
+    # 5) 线上不变量：hermit-frpc 载入的配置不能比 frpc-harness.ini 旧
     run_live_freshness()
 
 
@@ -88,18 +90,18 @@ def _parse_iso(s):
 
 
 def run_live_freshness():
-    """frpc.StartedAt 必须 >= frpc.ini 的 mtime（否则配置改了没加载）。"""
+    """hermit-frpc.StartedAt 必须 >= frpc-harness.ini 的 mtime（否则配置改了没加载）。"""
     ini = None
-    for cand in (os.path.join(os.path.expanduser("~"), "Downloads", "frpc", "frpc.ini"),
-                 os.path.join(os.path.expanduser("~"), "Downloads", "frp", "frpc.ini")):
+    for cand in (os.path.join(os.path.expanduser("~"), "Downloads", "hermitclaw", "frp", "frpc-harness.ini"),
+                 os.path.join(os.path.expanduser("~"), "Downloads", "frp", "frpc-harness.ini")):
         if os.path.isfile(cand):
             ini = cand
             break
     if not ini:
-        print("[SKIP] frpc freshness (本机找不到 frpc.ini)", flush=True)
+        print("[SKIP] frpc freshness (本机找不到 frpc-harness.ini)", flush=True)
         return
     try:
-        p = subprocess.run(["docker", "inspect", "frpc", "--format", "{{.State.StartedAt}}"],
+        p = subprocess.run(["docker", "inspect", "hermit-frpc", "--format", "{{.State.StartedAt}}"],
                            capture_output=True, timeout=30)
         started = _parse_iso((p.stdout or b"").decode("utf-8", "replace"))
     except Exception as e:
@@ -107,8 +109,8 @@ def run_live_freshness():
         return
     mtime = datetime.fromtimestamp(os.path.getmtime(ini), tz=timezone.utc)
     # 给几秒余量：同一秒内的写入/重启不该误报
-    check("frpc loaded config no older than frpc.ini", started >= mtime - timedelta(seconds=5))
-    print("   -> frpc started %s / frpc.ini mtime %s" % (started.isoformat(), mtime.isoformat()), flush=True)
+    check("hermit-frpc loaded config no older than frpc-harness.ini", started >= mtime - timedelta(seconds=5))
+    print("   -> hermit-frpc started %s / frpc-harness.ini mtime %s" % (started.isoformat(), mtime.isoformat()), flush=True)
 
 
 if __name__ == "__main__":

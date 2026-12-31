@@ -1,9 +1,13 @@
 INITIAL_MESSAGE = "本项目非回合对话模式，对话后必须交付完整代码与交付件，使命必达。禁止中途确认，禁止未完成中断。禁止进入plan模式，直接行动，立刻调用工具，只输出结果。优先使用`Glob`/`Grep`工具代替`Read`工具。你负责的是完整的开发、测试、发现bug、变更的流程，项目是web app 8082（端口号），web app 8082所在的目录是/home/agent/.{agent}/workspace/project，如果project文件夹有web app，请查看启动脚本是否存在，/home/agent/.{agent}/workspace/project/user_start.sh。如果不存在启动脚本，请立即写好启动脚本user_start.sh，输出日志到当前目录下的logs/start.log。并且整理日志文件logs/agent_tui.log里的主要内容，梳理出项目构建的结构和细节，总结最后3轮对话的内容。项目所有惯例信息都在systemreadme.md中记载，最后更新项目README.md和项目SKILL.md。"
-# FRPC_PATH / FRPC_ALT_PATH: frpc 配置目录（容器内路径，由 docker-compose.yml 把宿主机 ../frpc 与 ../frp 挂载进来）。
-# 兼容 frp 与 frpc 两种目录：宿主机 frpc.ini 可能位于 frp 或 frpc 目录，优先使用实际存在的那个。
-# 使用位置：resolve_frpc_config_path()（探测 frpc.ini 实际位置，约 L202）；add_frpc_rule()（写入端口映射规则）。
-FRPC_PATH = "/Users/jimjiang/Downloads/frpc"
-FRPC_ALT_PATH = "/Users/jimjiang/Downloads/frp"
+# FRPC_PATH / FRPC_ALT_PATH: frpc 配置目录（容器内路径；docker-compose.yml 把项目 ./frp 挂到 /Users/jimjiang/Downloads/frp）。
+# 2026-12-31 拆分：hermit-claw 只管 harness 自己的 frpc —— 配置 frpc-harness.ini、容器 hermit-frpc、端口 <20000；
+# 2xxxx 端口归 harmony 的 frpc-harmony.ini / harmony-frpc 管理。
+# 使用位置：resolve_frpc_config_path()；add_frpc_rule()（写入端口映射规则）。
+FRPC_PATH = "/Users/jimjiang/Downloads/frp"
+FRPC_ALT_PATH = "/Users/jimjiang/Downloads/frpc"
+FRPC_CONFIG_FILE = "frpc-harness.ini"
+FRPC_CONTAINER_DEFAULT = "hermit-frpc"
+FRPC_MANAGED_MAX_PORT = 20000  # 本控制面只管理 <20000 的 harness 端口；2xxxx 交给 harmony
 
 def _d(tag, msg):
     """Debug 日志：写入 /logs/hermit/debug.log"""
@@ -710,20 +714,31 @@ def create_app(docker_client=None):
         return None
 
     def resolve_frpc_config_path():
-        # 兼容 frp / frpc 两种目录：优先返回实际存在 frpc.ini 的目录。
+        # 优先返回实际存在 frpc-harness.ini 的目录（2026-12-31 拆分配置后不再叫 frpc.ini）。
         for d in (FRPC_PATH, FRPC_ALT_PATH):
-            p = os.path.join(d, "frpc.ini")
+            p = os.path.join(d, FRPC_CONFIG_FILE)
             if os.path.isfile(p):
                 return p
         # 兜底：两者都不存在时写入主目录（FRPC_PATH），后续由挂载决定是否生效。
-        return os.path.join(FRPC_PATH, "frpc.ini")
+        return os.path.join(FRPC_PATH, FRPC_CONFIG_FILE)
+
+    def _frpc_container_name():
+        return (os.environ.get("FRPC_CONTAINER") or FRPC_CONTAINER_DEFAULT).strip()
+
+    def _is_harness_frpc_port(port):
+        """harness 只管理 <20000 的宿主端口；2xxxx 属于 harmony 的独立 frpc。"""
+        try:
+            p = int(port)
+        except (TypeError, ValueError):
+            return False
+        return 0 < p < FRPC_MANAGED_MAX_PORT
 
     # ------------------------------------------------------------------
     # frpc 规则管理（严谨版）
-    # 目标：frpc.ini 里 [mac<port>] 段始终等于「当前卡的端口映射」，且改动后
+    # 目标：frpc-harness.ini 里 [harness-<port>] 段始终等于「当前卡的端口映射」，且改动后
     #      能确认 frps 真的接受了（日志里出现 start proxy success），失败自动回滚。
     # 原则：
-    #   1) 只增删我们自己的 [mac<数字>] 段，绝不碰 [common] / [ssh] / 用户自定义段
+    #   1) 只增删我们自己的 [harness-<数字>] 段，绝不碰 [common] / [ssh] / 用户自定义段
     #   2) 文件写入原子化（临时文件 + os.replace），并保留最近 5 份备份
     #   3) 串行化（_FRPC_LOCK），避免并发保存互相覆盖
     #   4) 一批改动只重启一次 frpc；重启后按端口验证，未生效则回滚并报错
@@ -780,7 +795,7 @@ def create_app(docker_client=None):
         return None, None
 
     def _frpc_existing_ports(text, new_style_only=False):
-        """从 frpc.ini 里解析端口；new_style_only=True 时忽略旧命名 [mac<port>]。"""
+        """从 frpc-harness.ini 里解析 harness 端口；new_style_only=True 时忽略旧命名 [mac<port>]。"""
         out = set()
         for line in text.splitlines():
             s = line.strip()
@@ -789,16 +804,19 @@ def create_app(docker_client=None):
                 continue
             if new_style_only and s.startswith("[mac"):
                 continue
-            out.add(int(m.group(1)))
+            p = int(m.group(1))
+            if not _is_harness_frpc_port(p):
+                continue
+            out.add(p)
         return out
 
     # ---------------- frpc 规则清单（appfrpc.ini，只记段标题） ----------------
-    # 文件里列出的 [xxx] 就是 app 写入/管理的段；未列出的段（[common]/[ssh] 等）属于 frpc.ini 原有，
-    # app 永不删改。首次接入时把已有的 [mac<port>] 段登记进来（视为 app 的命名约定）。
+    # 文件里列出的 [xxx] 就是 app 写入/管理的段；未列出的段（[common]/[ssh] 等）属于 frpc-harness.ini 原有，
+    # app 永不删改。首次接入时把已有的 [harness-<port>] 段登记进来（视为 app 的命名约定）。
     def _appfrpc_path():
         return os.path.join(os.path.dirname(_frpc_path()), "appfrpc.ini")
 
-    _APPFRPC_HEADER = "# appfrpc.ini — control 自动维护：下列段由 app 管理，其余段为 frpc.ini 原有\n"
+    _APPFRPC_HEADER = "# appfrpc.ini — control 自动维护：下列段由 app 管理，其余段为 frpc-harness.ini 原有\n"
 
     def appfrpc_load():
         """返回 app 管理的段标题集合；文件不存在返回 None。"""
@@ -834,16 +852,20 @@ def create_app(docker_client=None):
         return out
 
     def appfrpc_bootstrap_if_needed():
-        """首次运行：把 frpc.ini 里已有的 [mac<port>] 段登记为 app 管理（其余不登记）。"""
+        """首次运行：把 frpc-harness.ini 里已有的 [harness-<port>] 段登记为 app 管理（其余不登记）。"""
         titles = appfrpc_load()
         if titles is not None:
             return titles
         try:
             sections = _frpc_sections(_frpc_read())
         except Exception as e:
-            print(f"[frpc] bootstrap: read frpc.ini failed: {e}", flush=True, file=sys.stderr)
+            print(f"[frpc] bootstrap: read {FRPC_CONFIG_FILE} failed: {e}", flush=True, file=sys.stderr)
             return set()
-        titles = {s for s in sections if _FRPC_RULE_RE.match(s)}
+        titles = set()
+        for s in sections:
+            m = _FRPC_RULE_RE.match(s)
+            if m and _is_harness_frpc_port(m.group(1)):
+                titles.add(s)
         try:
             appfrpc_save(titles)
             print(f"[frpc] bootstrap appfrpc.ini: {len(titles)} 个段归 app 管理", flush=True, file=sys.stderr)
@@ -870,10 +892,10 @@ def create_app(docker_client=None):
                 print(f"[frpc] WARNING: remove {section} failed: {e}", flush=True, file=sys.stderr)
 
     def _frpc_restart_verified(expected_ports, timeout=30):
-        """重启 frpc 并确认每个端口在日志里出现 start proxy success；返回 {port: ok}。"""
+        """重启 hermit-frpc 并确认每个端口在日志里出现 start proxy success；返回 {port: ok}。"""
         try:
             client = docker_client_or_default()
-            container = client.containers.get("frpc")
+            container = client.containers.get(_frpc_container_name())
             container.restart()
             container.reload()
             print(f"[frpc] restarted, verifying {sorted(expected_ports)}", flush=True, file=sys.stderr)
@@ -902,10 +924,15 @@ def create_app(docker_client=None):
         return ok
 
     def frpc_sync(add_ports=None, remove_ports=None, reason=""):
-        """按需增删 [mac<port>] 规则；返回 {ok, added, removed, verified, failed}。"""
-        add = sorted({int(p) for p in (add_ports or [])})
-        rem = sorted({int(p) for p in (remove_ports or [])} - set(add))
-        result = {"ok": True, "added": [], "removed": [], "verified": True, "failed": []}
+        """按需增删 frpc-harness.ini 的 [harness-<port>] 规则；返回 {ok, added, removed, verified, failed, delegated}。"""
+        raw_add = sorted({int(p) for p in (add_ports or [])})
+        raw_rem = sorted({int(p) for p in (remove_ports or [])} - set(raw_add))
+        delegated = sorted({p for p in (raw_add + raw_rem) if not _is_harness_frpc_port(p)})
+        add = [p for p in raw_add if _is_harness_frpc_port(p)]
+        rem = [p for p in raw_rem if _is_harness_frpc_port(p)]
+        result = {"ok": True, "added": [], "removed": [], "verified": True, "failed": [], "delegated": delegated}
+        if delegated:
+            print(f"[frpc] skip non-harness ports {delegated} (2xxxx belong to harmony frpc)", flush=True, file=sys.stderr)
         if not add and not rem:
             return result
         # 首次运行先登记现有段，保证「app 建的 / 原本就有的」可区分
@@ -988,7 +1015,7 @@ def create_app(docker_client=None):
             return result
 
     def frpc_reconcile(reason="startup"):
-        """对账：把当前所有卡片的宿主端口补进 frpc.ini（只补不删）。"""
+        """对账：把当前所有 harness 卡片的宿主端口（<20000）补进 frpc-harness.ini（只补不删）。"""
         try:
             appfrpc_bootstrap_if_needed()
             desired = set()
@@ -1016,6 +1043,7 @@ def create_app(docker_client=None):
                 except Exception as e:
                     print(f"[frpc] reconcile: read failed: {e}", flush=True, file=sys.stderr)
                     return {"ok": False}
+            desired = {p for p in desired if _is_harness_frpc_port(p)}
             missing = sorted(desired - existing)
             if not missing:
                 print(f"[frpc] reconcile({reason}): all {len(desired)} rules present", flush=True, file=sys.stderr)
@@ -1027,7 +1055,7 @@ def create_app(docker_client=None):
             return {"ok": False}
 
     def add_frpc_rule(port):
-        """兼容旧调用：确保某个宿主端口的 [mac<port>] 规则存在并生效。"""
+        """确保某个 harness 宿主端口（<20000）的 [harness-<port>] 规则存在并生效；2xxxx 由 harmony 管理。"""
         return frpc_sync(add_ports=[port], reason=f"add:{port}")
     def _platform_public_keys():
         """平台公钥：config/ssh/authorized_keys，一行一个；# 开头的行忽略。"""
@@ -3399,7 +3427,7 @@ cat logs/git-init.txt
 
     @app.get("/api/frpc/rules")
     def api_frpc_rules():
-        """查看 appfrpc.ini（app 管理的段标题）与 frpc.ini 实际段的差异。"""
+        """查看 appfrpc.ini（app 管理的段标题）与 frpc-harness.ini 实际段的差异。"""
         try:
             sections = _frpc_sections(_frpc_read())
         except Exception as e:

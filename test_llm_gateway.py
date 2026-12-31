@@ -44,7 +44,7 @@ CONTROL = os.environ.get("CONTROL_URL", "http://localhost:19080")
 GATEWAY = "harness-llm-gateway"
 GATEWAY_URL = "http://%s:8080" % GATEWAY
 CARD = os.environ.get("GW_TEST_CARD", "19091-picturetext")
-FRPC_INI = os.environ.get("FRPC_INI", r"C:\Users\qq939\Downloads\frp\frpc.ini")
+FRPC_INI = os.environ.get("FRPC_INI", r"C:\Users\qq939\Downloads\hermitclaw\frp\frpc-harness.ini")
 
 failures = []
 skips = []
